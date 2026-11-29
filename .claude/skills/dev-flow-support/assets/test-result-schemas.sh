@@ -11,6 +11,9 @@
 #     file (one line) naming a substring the validator's rejection MUST
 #     contain, so "rejected" is checked for the expected reason, not just
 #     rejected at all. Every invalid fixture requires one.
+#   The stage-outcome directory instead uses multiple nonblank lines: every
+#     validator FAIL line must contain a fragment, and every fragment must
+#     appear in a FAIL line (see ai/schemas/README.md).
 set -euo pipefail
 
 repo="$(git rev-parse --show-toplevel)"
@@ -22,6 +25,57 @@ fixtures_dir="ai/schemas/fixtures"
 
 test_tmp="$(mktemp -d)"
 trap 'rm -rf "$test_tmp"' EXIT
+
+# Receipt waivers must be governed by the same complete projection a run
+# retains. Generate test variants through the production resolver so a partial
+# fixture cannot accidentally imply review-off.
+resolve_receipt_policy() {
+    local destination="$1" integration="$2" trigger="${3:-after-ci}" source="$test_tmp/receipt-policy.toml"
+    sed -E "s/^[[:space:]]*integration[[:space:]]*=[[:space:]]*[0-9]+/integration = $integration/;s/^[[:space:]]*review_trigger[[:space:]]*=[[:space:]]*\"after-ci\"/review_trigger = \"$trigger\"/" \
+        .devflow.toml >"$source"
+    node ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs resolve --policy "$source" --registry agent-registry.json \
+        --taskfile-dir . --json >"$destination"
+}
+
+# Replace this repo's [stage.integration] reviewer declaration (the per-reviewer
+# `finder = [ ... ]` table, or a legacy `finders = [...]` line) with the given
+# text, so each variant states exactly the configured finders it models.
+integration_finders_variant() {
+    REPLACEMENT="$1" awk '
+        /^\[stage\.integration\]$/ { in_int = 1; print; print ENVIRON["REPLACEMENT"]; next }
+        in_int && /^\[/ { in_int = 0 }
+        in_int && /^finder = \[$/ { skipping = 1; next }
+        skipping { if ($0 == "]") skipping = 0; next }
+        in_int && /^finders[[:space:]]*=/ { next }
+        { print }
+    ' .devflow.toml
+}
+
+# Produce each policy variant with the production resolver.  The receipt
+# boundary must consume the same resolved finder entries as the integrator and
+# readiness gate, rather than a hand-built approximation of their output.
+resolve_receipt_policy_variant() {
+    local destination="$1" integration="$2" variant="$3"
+    local source="$test_tmp/receipt-policy-${variant}.toml"
+    case "$variant" in
+    gates-false)
+        integration_finders_variant 'finder = [{ id = "codex-cloud", gates = false, budget = 1 }]' >"$source"
+        ;;
+    budget-zero)
+        integration_finders_variant 'finder = [{ id = "codex-cloud", budget = 0 }]' >"$source"
+        ;;
+    explicit-required)
+        integration_finders_variant 'finder = [{ id = "codex-cloud", gates = true, budget = 1 }]' >"$source"
+        ;;
+    selected-codex)
+        integration_finders_variant 'finders = ["coderabbit-cloud"]' >"$source"
+        ;;
+    *) fail "unknown receipt policy variant $variant" ;;
+    esac
+    sed -E "s/^[[:space:]]*integration[[:space:]]*=[[:space:]]*[0-9]+/integration = $integration/" "$source" >"$source.resolved"
+    node ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs resolve --policy "$source.resolved" --registry agent-registry.json \
+        --taskfile-dir . --json >"$destination"
+}
 
 fail() {
     # shell-robustness: ok — always exits, so its status is never read
@@ -147,6 +201,8 @@ node --input-type=module - "$schemas_dir/brief.envelope.schema.json" \
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
+import { canonicalJson } from './ai/skills/universal/dev-flow-support/assets/lib/json-schema-subset.mjs'
 
 const [schemaFile, validDir, validator, mutationDir] = process.argv.slice(2)
 const beginMarker = '<!-- BEGIN SCHEMA-BOUND ENVELOPE FACTS -->'
@@ -346,6 +402,8 @@ kind_for_dir() {
     adjudication.schema) echo "adjudication" ;;
     run.schema) echo "run" ;;
     plan) echo "plan" ;;
+    lane-status) echo "lane-status" ;;
+    stage-outcome) echo "stage-outcome" ;;
     *) fail "fixtures directory does not map to a known schema kind: $1" ;;
     esac
 }
@@ -360,6 +418,8 @@ schema_file_for_dir() {
     adjudication.schema) echo "adjudication.schema.json" ;;
     run.schema) echo "run.schema.json" ;;
     plan) echo "plan.schema.json" ;;
+    lane-status) echo "lane-status.schema.json" ;;
+    stage-outcome) echo "stage-outcome.schema.json" ;;
     *) fail "fixtures directory does not map to a known schema file: $1" ;;
     esac
 }
@@ -439,10 +499,29 @@ for dir in "$fixtures_dir"/*/; do
             if out="$(node "$validator" "$kind" "$f" 2>&1)"; then
                 fail "invalid fixture accepted (should have been rejected): $f"
             fi
-            case "$out" in
-            *"$expected"*) ;;
-            *) fail "$f rejected for the wrong reason — expected substring '$expected', got: $out" ;;
-            esac
+            if [ "$base" = stage-outcome ]; then
+                reason_fragments="$test_tmp/stage-outcome-$base-reasons.txt"
+                fail_output="$test_tmp/stage-outcome-$base-failures.txt"
+                : >"$reason_fragments"
+                while IFS= read -r reason || [ -n "$reason" ]; do
+                    [[ "$reason" =~ [^[:space:]] ]] || continue
+                    printf '%s\n' "$reason" >>"$reason_fragments"
+                done <"$reason_file"
+                [ -s "$reason_fragments" ] || fail "$reason_file has no non-empty reason lines"
+                printf '%s\n' "$out" | grep '^FAIL' >"$fail_output" || true
+                [ -s "$fail_output" ] || fail "$f produced no FAIL lines"
+                while IFS= read -r fail_line; do
+                    grep -Fqf "$reason_fragments" <<<"$fail_line" || fail "$f has a FAIL line with no reason fragment: $fail_line"
+                done <"$fail_output"
+                while IFS= read -r reason; do
+                    grep -Fq -- "$reason" "$fail_output" || fail "$f has no FAIL line containing reason fragment '$reason'"
+                done <"$reason_fragments"
+            else
+                case "$out" in
+                *"$expected"*) ;;
+                *) fail "$f rejected for the wrong reason — expected substring '$expected', got: $out" ;;
+                esac
+            fi
         done
     fi
     echo "PASS: every invalid $base fixture is rejected for its documented reason"
@@ -455,6 +534,18 @@ echo "PASS: fixture corpus OK ($valid_count valid, $invalid_count invalid, $fixt
 # fixture walk above: a run keeps its original fence, can only append expansion
 # records after first appearing, and split dependencies follow wave order.
 for regression in \
+    plan/valid/released-wave-queue-binding.json \
+    plan/valid/released-wave-issue-binding.json \
+    plan/valid/wave-release-revision.json \
+    plan/invalid/released-wave-forged-revision.json \
+    plan/invalid/released-wave-cleared-revision.json \
+    plan/invalid/released-wave-transferred-revision.json \
+    plan/invalid/released-wave-renumbered-cleared-revision.json \
+    plan/valid/released-wave-renumbered-carried-revision.json \
+    plan/invalid/released-wave-live-predecessor.json \
+    plan/invalid/released-wave-open-blocker.json \
+    plan/invalid/released-wave-missing-pr.json \
+    plan/invalid/released-wave-skipped.json \
     plan/valid/recomputed.json \
     plan/valid/merge-queue.json \
     plan/valid/handed-off-without-queue.json \
@@ -486,14 +577,18 @@ node --input-type=module - "$schemas_dir/plan.schema.json" \
     "$fixtures_dir/plan/valid/recomputed.json" \
     "$fixtures_dir/plan/valid/lane-profiles.json" \
     "$fixtures_dir/plan/valid/merge-queue.json" \
+    "$fixtures_dir/plan/valid/multi-repo-bases.json" \
+    "$fixtures_dir/plan/valid/retained-pending-lane.json" \
     "$validator" "$test_tmp/plan-mutations" <<'NODE'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
+import { canonicalJson } from './ai/skills/universal/dev-flow-support/assets/lib/json-schema-subset.mjs'
 
-const [schemaFile, fixtureFile, expansionFixtureFile, profileFixtureFile, queueFixtureFile, validator, mutationDir] = process.argv.slice(2)
+const [schemaFile, fixtureFile, expansionFixtureFile, profileFixtureFile, queueFixtureFile, multiRepoFixtureFile, retainedFixtureFile, validator, mutationDir] = process.argv.slice(2)
 const schema = JSON.parse(readFileSync(schemaFile, 'utf8'))
-const fixtures = [fixtureFile, expansionFixtureFile, profileFixtureFile, queueFixtureFile].map((file) => JSON.parse(readFileSync(file, 'utf8')))
+const fixtures = [fixtureFile, expansionFixtureFile, profileFixtureFile, queueFixtureFile, multiRepoFixtureFile, retainedFixtureFile].map((file) => JSON.parse(readFileSync(file, 'utf8')))
 
 function resolveRef(ref) {
   if (typeof ref !== 'string' || !ref.startsWith('#/')) return null
@@ -570,6 +665,108 @@ function runMutation(kind, pattern, name = null) {
   const output = `${result.stdout ?? ''}${result.stderr ?? ''}`
   if (result.status === 0 || !output.includes(expected)) {
     console.error(`FAIL: plan ${kind} mutation did not produce ${JSON.stringify(expected)}: ${output.trim()}`)
+    failures += 1
+  }
+}
+
+for (const [name, mutate, expected] of [
+  ['missing-repository-base', (p) => { delete p.repository_bases }, 'requires a repository_bases entry'],
+  ['duplicate-repository-base', (p) => { p.repository_bases.push(p.repository_bases[0]) }, 'duplicate repository_bases repository'],
+  ['unowned-repository-base', (p) => { p.repository_bases.push({ repo: 'example/absent', base_sha: 'a'.repeat(40) }) }, 'must name a foreign repository'],
+]) {
+  const mutation = JSON.parse(readFileSync(multiRepoFixtureFile, 'utf8'))
+  const entry = mutation.revisions[0]
+  mutate(entry.plan)
+  entry.digest = createHash('sha256').update(canonicalJson({ seq: entry.seq, plan: entry.plan, at: entry.at, reason: entry.reason, prev_digest: entry.prev_digest })).digest('hex')
+  const file = path.join(mutationDir, name + '.json')
+  writeFileSync(file, JSON.stringify(mutation))
+  const result = spawnSync(process.execPath, [validator, 'plan', file], { encoding: 'utf8' })
+  if (result.status !== 1 || !result.stderr.includes(expected)) {
+    console.error('FAIL: ' + name + ': ' + result.stderr)
+    failures += 1
+  }
+}
+
+// Live -> retained must preserve the full effective policy even without lane_profiles.
+for (const change of [false, true]) {
+  const mutation = JSON.parse(readFileSync(retainedFixtureFile, 'utf8'))
+  if (mutation.revisions.some(({plan}) => plan.lane_profiles !== undefined)) throw new Error('fallback fixture unexpectedly has lane_profiles')
+  if (change) mutation.revisions[1].plan.retained_lanes[0].policy.caps.challenge += 1
+  let previous = 'genesis'
+  for (const entry of mutation.revisions) {
+    entry.prev_digest = previous
+    entry.digest = createHash('sha256').update(canonicalJson({ seq: entry.seq, plan: entry.plan, at: entry.at, reason: entry.reason, prev_digest: entry.prev_digest })).digest('hex')
+    previous = entry.digest
+  }
+  const file = path.join(mutationDir, `retained-fallback-policy-${change}.json`)
+  writeFileSync(file, JSON.stringify(mutation))
+  const result = spawnSync(process.execPath, [validator, 'plan', file], { encoding: 'utf8' })
+  if (result.status !== (change ? 1 : 0) || (change && !result.stderr.includes('must remain byte-identical across revision history'))) {
+    console.error('FAIL: retained fallback policy transition: ' + result.stderr)
+    failures += 1
+  }
+}
+
+// A fresh retained run keeps the stable lane's policy pinned.
+for (const change of [false, true]) {
+  const mutation = JSON.parse(readFileSync(retainedFixtureFile, 'utf8'))
+  const last = structuredClone(mutation.revisions.at(-1))
+  last.seq += 1
+  last.at = '2026-11-03T00:00:00Z'
+  last.reason = 'fresh retained run'
+  last.plan.retained_lanes[0].lane.run_id = 'fresh-retained-policy-run'
+  last.plan.retained_lanes[0].lane.expansions = []
+  if (change) last.plan.retained_lanes[0].policy.caps.challenge += 1
+  mutation.revisions.push(last)
+  let previous = 'genesis'
+  for (const entry of mutation.revisions) {
+    entry.prev_digest = previous
+    entry.digest = createHash('sha256').update(canonicalJson({ seq: entry.seq, plan: entry.plan, at: entry.at, reason: entry.reason, prev_digest: entry.prev_digest })).digest('hex')
+    previous = entry.digest
+  }
+  const file = path.join(mutationDir, `fresh-retained-policy-${change}.json`)
+  writeFileSync(file, JSON.stringify(mutation))
+  const result = spawnSync(process.execPath, [validator, 'plan', file], { encoding: 'utf8' })
+  if (result.status !== (change ? 1 : 0) || (change && !result.stderr.includes('must remain byte-identical across revision history'))) {
+    console.error('FAIL: fresh retained policy transition: ' + result.stderr)
+    failures += 1
+  }
+}
+
+// Retirement permits an unrelated delivery to reuse the old lane name.
+{
+  const mutation = JSON.parse(readFileSync(retainedFixtureFile, 'utf8'))
+  const last = structuredClone(mutation.revisions.at(-1))
+  last.seq += 1
+  last.at = '2026-11-03T00:00:00Z'
+  last.reason = 'retire completed delivery and reuse lane name'
+  const retained = last.plan.retained_lanes[0]
+  const retiredIssue = retained.lane.issue
+  last.plan.issues.find((issue) => issue.number === retiredIssue).verdict = 'done'
+  last.plan.merge_queue = last.plan.merge_queue.filter((entry) => entry.issue !== retiredIssue)
+  last.plan.issues.push({ number: 938, title: 'New delivery', url: 'https://github.com/example/repo/issues/938',
+    verdict: 'handed-off', candidate_files: ['first.txt'], blocked_by: [], pr: 1938 })
+  retained.lane.issue = 938
+  retained.lane.branch = '938-new'
+  retained.lane.run_id = 'run-938'
+  retained.lane.expansions = []
+  retained.policy.caps.challenge += 1
+  for (const wave of last.plan.waves) {
+    wave.issues = wave.issues.map((issue) => issue === retiredIssue ? 938 : issue)
+  }
+  last.plan.merge_queue.push({ issue: 938, pr: 1938 })
+  mutation.revisions.push(last)
+  let previous = 'genesis'
+  for (const entry of mutation.revisions) {
+    entry.prev_digest = previous
+    entry.digest = createHash('sha256').update(canonicalJson({ seq: entry.seq, plan: entry.plan, at: entry.at, reason: entry.reason, prev_digest: entry.prev_digest })).digest('hex')
+    previous = entry.digest
+  }
+  const file = path.join(mutationDir, 'retired-delivery-lane-reuse.json')
+  writeFileSync(file, JSON.stringify(mutation))
+  const result = spawnSync(process.execPath, [validator, 'plan', file], { encoding: 'utf8' })
+  if (result.status !== 0) {
+    console.error('FAIL: unrelated retained delivery may reuse lane name: ' + result.stderr)
     failures += 1
   }
 }
@@ -729,7 +926,19 @@ const SEMANTIC_ONLY = new Set([
   'result.integrator.schema/invalid/finder-cycle-quota-exhausted-claims-pending.json',
   'result.integrator.schema/invalid/finder-cycle-transient-read-claims-clean.json',
   'result.integrator.schema/invalid/settled-at-produced-at-mismatch.json',
-  'result.integrator.schema/invalid/applied-dispositions-future-integration-round.json'
+  'result.integrator.schema/invalid/applied-dispositions-future-integration-round.json',
+  // harmon-devkit#1897: whether `collection.incomplete` names what the
+  // payload's own evidence and the envelope head show is a comparison between
+  // sibling fields, which no keyword in this subset can express.
+  'result.integrator.schema/invalid/collection-head-moved-unnamed.json',
+  'result.integrator.schema/invalid/collection-read-failed-unnamed.json',
+  // challenge-r1-codex-adversarial-4: the one bounded retry compares
+  // next_action with the sibling trigger and pins two integers together.
+  'result.integrator.schema/invalid/collection-retry-after-retry.json',
+  'result.integrator.schema/invalid/collection-retry-unbounded.json',
+  // challenge-r5-codex-adversarial-1: a blocked result's next action compares
+  // the payload with the envelope status, which the payload schema cannot see.
+  'result.integrator.schema/invalid/collection-blocked-not-stop.json'
 ])
 
 let failures = 0
@@ -1872,6 +2081,200 @@ usage_error_case \
     "--receipt on an integrator result without --known-ids or --run-id is a usage error" \
     integrator "$fixtures_dir/result.integrator.schema/valid/verdict-clean.json" --receipt
 
+# A schema-valid pending report is useful while an integrator is waiting for
+# CI, but receipt mode is the durable admission boundary.  Keep the bare
+# validator permissive for that truthful diagnostic and refuse its promotion
+# to immutable evidence only when every receipt context flag is present.
+pending_integrator_receipt="$test_tmp/pending-integrator-receipt.json"
+jq '.payload.checks[0].bucket = "pending" | .payload.verdict = "pending" | .payload.codex_cycle.exit_code = 11 | del(.payload.codex_cycle.accepted, .payload.applied_dispositions)' \
+    "$fixtures_dir/result.integrator.schema/valid/verdict-clean.json" >"$pending_integrator_receipt"
+node "$validator" integrator "$pending_integrator_receipt" >/dev/null ||
+    fail "a pending integrator diagnostic should remain schema-valid outside receipt mode"
+run_context_case \
+    "a strict integrator receipt requires live authentication context" \
+    integrator "$pending_integrator_receipt" \
+    "--receipt requires --codex-repo-dir" \
+    --receipt --run-id "run-4001-verdict-clean" --initiated-by human --known-ids "$empty_ids_file"
+
+# Receipt mode must reject incomplete observations wherever they appear.  The
+# auth context is intentionally unreachable here: terminality is a local,
+# shared admission invariant, so strict validation must fail before attempting
+# to authenticate a checker state for a pending finder or transient Codex read.
+unreachable_integrator_record="$test_tmp/unreachable-run.json"
+printf '%s\n' '{"run_id":"unreachable"}' >"$unreachable_integrator_record"
+pending_finder_receipt="$test_tmp/pending-finder-integrator-receipt.json"
+jq '.run = {run_id:"run-4004-completed-observation",initiated_by:"human"}
+  | .payload.verdict = "findings"
+  | .payload.findings = [{id:"integration-r1-human-1",body:"human finding",source_id:"1004"}]
+  | .payload.finder_cycles = [{finder:"coderabbit-cloud",head:.head,cycle:1,attempt:1,exit_code:11}]
+  | del(.payload.applied_dispositions)' \
+    "$fixtures_dir/result.integrator.schema/valid/verdict-clean.json" >"$pending_finder_receipt"
+run_context_case \
+    "a strict integrator receipt rejects a pending finder even with findings" \
+    integrator "$pending_finder_receipt" \
+    "finder_cycles[0] (coderabbit-cloud): checker exit_code 11 is not a completed observation" \
+    --receipt --run-id "run-4004-completed-observation" --initiated-by human --known-ids "$empty_ids_file" \
+    --integrator-record "$unreachable_integrator_record" --codex-state "$test_tmp/unreachable-state.json" --codex-repo-dir "$test_tmp"
+
+transient_codex_receipt="$test_tmp/transient-codex-integrator-receipt.json"
+jq '.run = {run_id:"run-4004-completed-observation",initiated_by:"human"}' \
+    "$fixtures_dir/result.integrator.schema/valid/transient-read-with-finding-findings.json" >"$transient_codex_receipt"
+run_context_case \
+    "a strict integrator receipt rejects a transient Codex read even with findings" \
+    integrator "$transient_codex_receipt" \
+    "codex_cycle: checker exit_code 16 is not a completed observation" \
+    --receipt --run-id "run-4004-completed-observation" --initiated-by human --known-ids "$empty_ids_file" \
+    --integrator-record "$unreachable_integrator_record" --codex-state "$test_tmp/unreachable-state.json" --codex-repo-dir "$test_tmp"
+
+# A cap-zero/null cycle has no live checker state to authenticate. It must
+# still supply the retained run record, whose adjacent policy is the evidence
+# that Codex was disabled; requiring a dummy state file would turn the strict
+# boundary into an invitation to fabricate one. Conversely, an effective
+# selection only ADDS finders to the policy's configured set: selecting another
+# finder may not silently waive configured codex-cloud.
+null_cycle_receipt="$test_tmp/null-cycle-integrator-receipt.json"
+cp "$fixtures_dir/result.integrator.schema/valid/codex-cycle-null.json" "$null_cycle_receipt"
+receipt_context_dir="$test_tmp/null-cycle-receipt-context"
+mkdir -p "$receipt_context_dir"
+null_cycle_record="$receipt_context_dir/run.json"
+cat >"$null_cycle_record" <<'JSON'
+{"run_id":"run-4003-codex-cycle-null"}
+JSON
+resolve_receipt_policy "$receipt_context_dir/policy.json" 0
+accept_context_case \
+    "a strict cap-zero/null integrator receipt authenticates its retained policy without checker state" \
+    integrator "$null_cycle_receipt" \
+    --receipt --run-id "run-4003-codex-cycle-null" --initiated-by human --known-ids "$empty_ids_file" \
+    --integrator-record "$null_cycle_record"
+
+selected_other_record="$receipt_context_dir/selected-other-run.json"
+printf '%s\n' '{"run_id":"run-4003-codex-cycle-null","finder_selection":[{"stage":"integration","effective":["other-finder"]}]}' >"$selected_other_record"
+accept_context_case \
+    "a selected non-Codex finder opens no cycle under cap zero" \
+    integrator "$null_cycle_receipt" \
+    --receipt --run-id "run-4003-codex-cycle-null" --initiated-by human --known-ids "$empty_ids_file" \
+    --integrator-record "$selected_other_record"
+
+resolve_receipt_policy_variant "$receipt_context_dir/policy.json" 0 selected-codex
+jq -e '.rounds.integration == 0 and (.stages.integration.finders | index("coderabbit-cloud") != null)' \
+    "$receipt_context_dir/policy.json" >/dev/null || fail "cap-zero policy omitted the configured non-Codex finder"
+accept_context_case \
+    "a configured non-Codex finder opens no cycle under cap zero" \
+    integrator "$null_cycle_receipt" \
+    --receipt --run-id "run-4003-codex-cycle-null" --initiated-by human --known-ids "$empty_ids_file" \
+    --integrator-record "$null_cycle_record"
+resolve_receipt_policy_variant "$receipt_context_dir/policy.json" 1 selected-codex
+run_context_case \
+    "a configured non-Codex finder still requires evidence with positive integration capacity" \
+    integrator "$null_cycle_receipt" \
+    "finder_cycles: required finder coderabbit-cloud has no reported cycle" \
+    --receipt --run-id "run-4003-codex-cycle-null" --initiated-by human --known-ids "$empty_ids_file" \
+    --integrator-record "$null_cycle_record"
+resolve_receipt_policy_variant "$receipt_context_dir/policy.json" 1 gates-false
+run_context_case \
+    "a selected non-Codex finder still requires evidence with positive integration capacity" \
+    integrator "$null_cycle_receipt" \
+    "finder_cycles: required finder other-finder has no reported cycle" \
+    --receipt --run-id "run-4003-codex-cycle-null" --initiated-by human --known-ids "$empty_ids_file" \
+    --integrator-record "$selected_other_record"
+
+resolve_receipt_policy "$receipt_context_dir/policy.json" 1 after-ci
+run_context_case \
+    "an added integration finder cannot waive configured codex-cloud for a null receipt" \
+    integrator "$null_cycle_receipt" \
+    "null is allowed only when the recorded resolved integration/finder policy disables Codex" \
+    --receipt --run-id "run-4003-codex-cycle-null" --initiated-by human --known-ids "$empty_ids_file" \
+    --integrator-record "$selected_other_record"
+
+resolve_receipt_policy_variant "$receipt_context_dir/policy.json" 1 gates-false
+accept_context_case \
+    "a gates-false Codex finder from the resolved policy permits a null receipt" \
+    integrator "$null_cycle_receipt" \
+    --receipt --run-id "run-4003-codex-cycle-null" --initiated-by human --known-ids "$empty_ids_file" \
+    --integrator-record "$null_cycle_record"
+
+resolve_receipt_policy_variant "$receipt_context_dir/policy.json" 1 budget-zero
+accept_context_case \
+    "a budget-zero Codex finder from the resolved policy permits a null receipt" \
+    integrator "$null_cycle_receipt" \
+    --receipt --run-id "run-4003-codex-cycle-null" --initiated-by human --known-ids "$empty_ids_file" \
+    --integrator-record "$null_cycle_record"
+
+resolve_receipt_policy_variant "$receipt_context_dir/policy.json" 1 explicit-required
+run_context_case \
+    "an explicitly required Codex finder still rejects a null receipt" \
+    integrator "$null_cycle_receipt" \
+    "null is allowed only when the recorded resolved integration/finder policy disables Codex" \
+    --receipt --run-id "run-4003-codex-cycle-null" --initiated-by human --known-ids "$empty_ids_file" \
+    --integrator-record "$null_cycle_record"
+
+selected_codex_record="$receipt_context_dir/selected-codex-run.json"
+printf '%s\n' '{"run_id":"run-4003-codex-cycle-null","finder_selection":[{"stage":"integration","effective":["codex-cloud"]}]}' >"$selected_codex_record"
+resolve_receipt_policy_variant "$receipt_context_dir/policy.json" 1 selected-codex
+run_context_case \
+    "a selected Codex finder adds to the resolved policy and rejects a null receipt" \
+    integrator "$null_cycle_receipt" \
+    "null is allowed only when the recorded resolved integration/finder policy disables Codex" \
+    --receipt --run-id "run-4003-codex-cycle-null" --initiated-by human --known-ids "$empty_ids_file" \
+    --integrator-record "$selected_codex_record"
+
+# A required-Codex terminal CI failure is a blocked diagnostic, never a
+# completed immutable receipt. The policy timing does not waive that boundary.
+after_ci_failure_receipt="$test_tmp/after-ci-failure-integrator-receipt.json"
+jq '
+  .payload.verdict = "findings"
+  | .payload.checks[0].bucket = "fail"
+  | .payload.findings = [{id:"integration-r1-human-1",body:"required build failed",source_id:"1004"}]
+  | del(.payload.applied_dispositions)
+' "$null_cycle_receipt" >"$after_ci_failure_receipt"
+resolve_receipt_policy "$receipt_context_dir/policy.json" 1 after-ci
+run_context_case \
+    "a strict after-ci required-check failure remains outside completed receipts" \
+    integrator "$after_ci_failure_receipt" \
+    "required-Codex failures remain blocked diagnostics, not completed receipts" \
+    --receipt --run-id "run-4003-codex-cycle-null" --initiated-by human --known-ids "$empty_ids_file" \
+    --integrator-record "$null_cycle_record"
+resolve_receipt_policy "$receipt_context_dir/policy.json" 1 after-ci-first
+run_context_case \
+    "after-ci-first keeps a failed first integration head outside completed receipts" \
+    integrator "$after_ci_failure_receipt" \
+    "required-Codex failures remain blocked diagnostics, not completed receipts" \
+    --receipt --run-id "run-4003-codex-cycle-null" --initiated-by human --known-ids "$empty_ids_file" \
+    --integrator-record "$null_cycle_record"
+jq '.payload.checks[0].bucket = "pending"' "$after_ci_failure_receipt" >"$test_tmp/pending-after-ci-receipt.json"
+run_context_case \
+    "a pending after-ci receipt cannot use the failed-check null-cycle admission" \
+    integrator "$test_tmp/pending-after-ci-receipt.json" \
+    "pending checks cannot be admitted as an integrator receipt" \
+    --receipt --run-id "run-4003-codex-cycle-null" --initiated-by human --known-ids "$empty_ids_file" \
+    --integrator-record "$null_cycle_record"
+
+# Identity is checked before every null-cycle return, including cap zero.
+foreign_null_cycle_record="$test_tmp/foreign-null-cycle-run.json"
+printf '%s\n' '{"run_id":"foreign-run"}' >"$foreign_null_cycle_record"
+cp "$receipt_context_dir/policy.json" "$test_tmp/policy.json"
+run_context_case \
+    "a null-cycle receipt refuses a retained record for another run before evaluating its waiver" \
+    integrator "$null_cycle_receipt" \
+    "integrator authentication record does not name this envelope run" \
+    --receipt --run-id "run-4003-codex-cycle-null" --initiated-by human --known-ids "$empty_ids_file" \
+    --integrator-record "$foreign_null_cycle_record"
+
+rm "$receipt_context_dir/policy.json"
+run_context_case \
+    "a strict null-cycle receipt refuses an absent retained policy" \
+    integrator "$null_cycle_receipt" \
+    "cannot read the recorded resolved policy" \
+    --receipt --run-id "run-4003-codex-cycle-null" --initiated-by human --known-ids "$empty_ids_file" \
+    --integrator-record "$null_cycle_record"
+printf '{not json\n' >"$receipt_context_dir/policy.json"
+run_context_case \
+    "a strict null-cycle receipt refuses a malformed retained policy" \
+    integrator "$null_cycle_receipt" \
+    "cannot read the recorded resolved policy" \
+    --receipt --run-id "run-4003-codex-cycle-null" --initiated-by human --known-ids "$empty_ids_file" \
+    --integrator-record "$null_cycle_record"
+
 run_context_case \
     "an integrator finding id colliding with --known-ids is rejected" \
     integrator \
@@ -2059,11 +2462,20 @@ function checkCoverage(schemaFile, required, enums, reasonsText) {
 }
 
 function reasonsTextFor(dir) {
-  const invalidDir = path.join(fixturesDir, dir, 'invalid')
+  const sourceDirs = [dir]
+  // Role payloads also appear inside the composed envelope fixture corpus.
+  // Reuse those diagnostics for nested role-field coverage so a new shared
+  // payload property need not duplicate whole envelopes under each role.
+  if (dir === 'result.challenger.schema' || dir === 'result.reviewer.schema') {
+    sourceDirs.push('result.envelope.schema')
+  }
   let reasons = ''
-  if (existsSync(invalidDir)) {
-    for (const entry of readdirSync(invalidDir)) {
-      if (entry.endsWith('.reason')) reasons += `${readFileSync(path.join(invalidDir, entry), 'utf8')}\n`
+  for (const sourceDir of sourceDirs) {
+    const invalidDir = path.join(fixturesDir, sourceDir, 'invalid')
+    if (existsSync(invalidDir)) {
+      for (const entry of readdirSync(invalidDir)) {
+        if (entry.endsWith('.reason')) reasons += `${readFileSync(path.join(invalidDir, entry), 'utf8')}\n`
+      }
     }
   }
   return reasons
@@ -2125,3 +2537,602 @@ process.exit(failures === 0 ? 0 : 1)
 NODE
 
 echo "result schemas conformance OK"
+
+# Atomic publisher: invalid writes preserve the exact old bytes, successful
+# writes advance seq, and a competing publisher cannot overwrite the file.
+node --input-type=module - "$test_tmp" "$validator" <<'NODE'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { spawnSync } from 'node:child_process'
+const [dir, validator] = process.argv.slice(2)
+const writer = path.join(path.dirname(validator), 'lane-status.mjs')
+const file = path.join(dir, 'lane-status-a1.json')
+const common = ['set', '--file', file, '--stage', 'challenge', '--round', '1', '--head', 'a'.repeat(40), '--summary', 'Waiting for ruling']
+function set(args, expected = 0) {
+  const result = spawnSync(process.execPath, [writer, ...common, ...args], { encoding: 'utf8' })
+  assert.equal(result.status, expected, result.stderr)
+}
+set(['--state', 'working', '--seq', '2'], 1)
+assert.equal(fs.existsSync(file), false)
+set(['--state', 'working'])
+const first = fs.readFileSync(file, 'utf8')
+for (const args of [['--state', 'unknown'], ['--state', 'decision-request'], ['--state', 'working', '--seq', '1'], ['--state', 'working', '--seq', '3']]) {
+  set(args, 1)
+  assert.equal(fs.readFileSync(file, 'utf8'), first)
+}
+const candidate = path.join(dir, 'unchanged-status.json')
+fs.writeFileSync(candidate, first)
+const unchanged = spawnSync(process.execPath, [validator, 'lane-status', candidate, '--prev', file], { encoding: 'utf8' })
+assert.equal(unchanged.status, 1)
+assert.match(unchanged.stderr, /increase by exactly 1/)
+set(['--state', 'decision-request', '--request-id', 'DR-7'])
+assert.equal(JSON.parse(fs.readFileSync(file)).seq, 2)
+set(['--state', 'working'])
+assert.equal(JSON.parse(fs.readFileSync(file)).request_id, undefined)
+assert.equal(JSON.parse(fs.readFileSync(file)).seq, 3)
+const latest = fs.readFileSync(file, 'utf8')
+fs.writeFileSync(`${file}.lock`, 'held')
+set(['--state', 'blocked'], 1)
+assert.equal(fs.readFileSync(file, 'utf8'), latest)
+fs.unlinkSync(`${file}.lock`)
+fs.writeFileSync(file, '{invalid')
+set(['--state', 'working'], 1)
+assert.equal(fs.readFileSync(file, 'utf8'), '{invalid')
+assert.deepEqual(fs.readdirSync(dir).filter(name => name.startsWith('.lane-status-a1.json.')), [])
+console.log('PASS: lane status sequence and atomic publication')
+NODE
+
+# The documented strict null-cycle invocation needs the retained policy proof.
+resolve_receipt_policy "$receipt_context_dir/policy.json" 0
+node "$validator" integrator "$null_cycle_receipt" \
+    --receipt --run-id run-4003-codex-cycle-null --initiated-by human --known-ids "$empty_ids_file" \
+    --integrator-record "$null_cycle_record" >/dev/null || fail "documented null-cycle invocation failed"
+null_missing_rc=0
+null_missing_output="$(node "$validator" integrator "$null_cycle_receipt" \
+    --receipt --run-id run-4003-codex-cycle-null --initiated-by human --known-ids "$empty_ids_file" 2>&1)" || null_missing_rc=$?
+[ "$null_missing_rc" -eq 2 ] || fail "missing null-cycle record returned $null_missing_rc"
+grep -Fxq -- 'validate-result-schemas: --receipt requires --integrator-record for kind integrator' <<<"$null_missing_output" || fail "missing null-cycle record was not named"
+echo 'PASS: documented strict null-cycle invocation and missing record'
+
+# A takeover appends recovery evidence without laundering the lane outcome.
+TAKEOVER_TEST_DIR="$test_tmp" node --input-type=module <<'NODE'
+import {readFileSync,writeFileSync} from 'node:fs'
+import {chainDigest} from './ai/skills/universal/dev-flow-support/assets/run-record.mjs'
+const dir=process.env.TAKEOVER_TEST_DIR
+const r=JSON.parse(readFileSync('ai/schemas/fixtures/run.schema/valid/further-along.json'))
+r.outcome='escalated';r.promotion=null
+r.stage_transitions.at(-1).exit='tooling blocker'
+const terminal={outcome:'escalated',at:'2026-10-01T00:00:00Z'}
+r.outcome_transitions=[{seq:0,...terminal,prev_digest:'genesis',digest:chainDigest(terminal,'genesis')}]
+const start={kind:'takeover',slate:'recovery',session:'bob',actor:'orchestrator-bob',reason:'tooling blocker',pr:r.pr,terminal_digest:r.outcome_transitions[0].digest,at:'2026-10-01T00:01:00Z'}
+const promotion={...start,kind:'promotion',at:'2026-10-01T00:02:00Z',head:'a'.repeat(40),gate_fingerprint:'fp'}
+const chain=(items)=>{let prev='genesis';return items.map((c,seq)=>{const digest=chainDigest(c,prev);const e={seq,...c,prev_digest:prev,digest};prev=digest;return e})}
+r.takeover_history=chain([start,promotion])
+writeFileSync(dir+'/takeover-valid.json',JSON.stringify(r))
+const variants={
+  'wrong-pr':items=>{items[0].pr={number:999,url:'https://github.com/o/r/pull/999'}},
+  'wrong-terminal':items=>{items[0].terminal_digest='b'.repeat(64)},
+  'backdated':items=>{items[1].at='2026-09-01T00:00:00Z'},
+  'identity-drift':items=>{items[1].session='eve'},
+  'missing-gate':items=>{delete items[1].gate_fingerprint},
+  'promotion-first':items=>{items[0].kind='promotion'},
+}
+for(const [name,mutate] of Object.entries(variants)){
+ const items=structuredClone([start,promotion]);mutate(items)
+ writeFileSync(dir+'/takeover-'+name+'.json',JSON.stringify({...r,takeover_history:chain(items)}))
+}
+for (const entry of r.takeover_history) entry.reason='tampered'
+writeFileSync(dir+'/takeover-tampered.json',JSON.stringify(r))
+NODE
+node "$validator" run "$test_tmp/takeover-valid.json" >/dev/null || fail 'valid escalated takeover refused'
+for mutation in wrong-pr wrong-terminal backdated identity-drift missing-gate promotion-first tampered; do
+    rc=0
+    node "$validator" run "$test_tmp/takeover-$mutation.json" >"$test_tmp/takeover-validation.log" 2>&1 || rc=$?
+    [ "$rc" -eq 1 ] || fail "takeover $mutation expected validation refusal, got $rc"
+    case "$mutation" in
+    wrong-pr | wrong-terminal) expected='must bind the original terminal outcome digest and same PR' ;;
+    backdated) expected='timestamp must not precede terminal outcome or takeover' ;;
+    identity-drift) expected='session must retain the taking-over orchestrator identity and reason' ;;
+    missing-gate) expected='only promotion records an exact head and gate fingerprint, both required' ;;
+    promotion-first) expected='expected one takeover followed by at most one promotion' ;;
+    tampered) expected='digest: does not match its own content — tampered' ;;
+    esac
+    grep -Fq -- "$expected" "$test_tmp/takeover-validation.log" || fail "takeover $mutation missing intended diagnostic: $expected"
+done
+echo 'PASS: takeover semantic binding, chronology, identity, promotion proof and digest checks'
+
+# Stage outcome fixtures, mapper contract, and lane-state projection.
+stage_fixture_dir="$fixtures_dir/stage-outcome"
+for fixture in "$stage_fixture_dir"/valid/*.json; do
+    node "$validator" stage-outcome "$fixture" >/dev/null || fail "valid stage outcome fixture rejected: $fixture"
+done
+TEST_TMP="$test_tmp" node --input-type=module <<'NODE'
+import assert from 'node:assert/strict'
+import { readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { resolve } from 'node:path'
+import { EXIT_CODES } from './ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs'
+import { laneStateForOutcome, mapStageExit, stageExitTable } from './ai/skills/universal/dev-flow-support/assets/lib/stage-outcome.mjs'
+
+const sortCodes = (codes) => [...new Set(codes)].sort((left, right) => left - right)
+const numericMatches = (text, pattern) => [...text.matchAll(pattern)].map((match) => Number(match[1]))
+const context = { run: { run_id: 'run-example', generation: 1 }, head: '0123456789abcdef0123456789abcdef01234567' }
+const table = stageExitTable()
+
+// The validator must run when invoked through a consumer-style symlinked
+// ancestor, not only through this checkout's real path.
+const symlinkedSupport = `${process.env.TEST_TMP}/symlinked-dev-flow-support`
+symlinkSync(resolve('ai/skills/universal/dev-flow-support'), symlinkedSupport, 'dir')
+const symlinkedInvalid = spawnSync(process.execPath, [
+  `${symlinkedSupport}/assets/validate-result-schemas.mjs`,
+  'stage-outcome',
+  resolve('ai/schemas/fixtures/stage-outcome/invalid/spent-retry.json'),
+], { encoding: 'utf8' })
+assert.equal(symlinkedInvalid.status, 1, 'symlinked validator must reject an invalid stage outcome')
+assert.match(symlinkedInvalid.stderr, /^FAIL: /m, 'symlinked validator must report its rejection')
+
+// The mapper paragraph keeps the contextual-stage qualification and the
+// reconcile-first rule for a failed round push.
+const mapperParagraph = readFileSync('ai/skills/universal/dev-flow-support/SKILL.md', 'utf8').replace(/\s+/g, ' ')
+for (const sentence of [
+  'The run-dependent rows, `record-pass.sh` exits 0, 20, and 25 and `push-fix-round.sh` exit 0, take a validated contextual stage instead.',
+  '`push-fix-round.sh` exit 4 cannot tell a landed, an absent and an indeterminate push apart, so before retrying the owner reconciles the attempt and uses a new event id for the replacement push.',
+]) assert.ok(mapperParagraph.includes(sentence), `dev-flow-support SKILL.md mapper paragraph keeps: ${sentence}`)
+assert.ok(!mapperParagraph.includes('every `progress` row declares its own continuation stage'), 'dev-flow-support SKILL.md mapper paragraph must not restore the unqualified progress-stage clause')
+
+// Each primitive owns its documented list: the review skill's recorder table,
+// the push broker's exit header, or the primitive header itself. The driver
+// documents every exit it can propagate; carry's 17 is consumed internally.
+const recordPassDoc = readFileSync('ai/skills/universal/review/SKILL.md', 'utf8')
+const recordPassSection = recordPassDoc.slice(recordPassDoc.indexOf('| Recorder exit |'), recordPassDoc.indexOf('`--owner-token` is also accepted'))
+const recordPassCodes = [...recordPassSection.matchAll(/^\|\s*([0-9][0-9, ]*)\s*\|/gm)]
+  .flatMap((match) => match[1].split(',').map((value) => Number(value.trim())))
+assert.ok(recordPassCodes.length, 'record-pass documentation table is missing')
+
+const exitEngineSource = readFileSync('ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs', 'utf8')
+function assertRecorderCoversEngine(source, declaredCodes) {
+  const header = source.match(/^\/\/ Exit codes:\n((?:\/\/   \d+ [^\n]+\n)+)/m)?.[1] ?? ''
+  const documentedCodes = numericMatches(header, /^\/\/   (\d+) /gm)
+  assert.deepEqual(sortCodes(documentedCodes), sortCodes([1, ...Object.values(declaredCodes)]),
+    'exit engine documentation differs from declared statuses plus usage exit 1')
+  // The recorder translates engine usage exit 1 into its own exit 2. The
+  // recorder alone returns 23 (adjudication) and 24 (finder slots).
+  const expectedRecorderCodes = sortCodes([...documentedCodes.filter(code => code !== 1), 23, 24])
+  assert.deepEqual(sortCodes(recordPassCodes), expectedRecorderCodes,
+    'record-pass documentation differs from forwarded engine and recorder-only statuses')
+}
+assertRecorderCoversEngine(exitEngineSource, EXIT_CODES)
+const newEngineStatus = exitEngineSource.replace('// Exit codes:\n', '// Exit codes:\n//   99 new status\n')
+assert.throws(() => assertRecorderCoversEngine(newEngineStatus, EXIT_CODES), /engine documentation differs/)
+assert.throws(() => assertRecorderCoversEngine(newEngineStatus, { ...EXIT_CODES, newStatus: 99 }), /record-pass documentation differs/)
+
+const brokerDoc = readFileSync('ai/skills/universal/review/assets/round-push.sh', 'utf8')
+const brokerSection = brokerDoc.slice(brokerDoc.indexOf('Exit status:'), brokerDoc.indexOf('EOF', brokerDoc.indexOf('Exit status:')))
+const pushFixCodes = numericMatches(brokerSection, /^\s+(\d+)\s/gm)
+assert.ok(pushFixCodes.length, 'round-push documented exit list is missing')
+
+const checkerDoc = readFileSync('ai/skills/universal/integrate/assets/check-codex-cloud-review.sh', 'utf8')
+const checkerHeader = checkerDoc.slice(0, checkerDoc.indexOf('set -euo pipefail'))
+const checkerCodes = numericMatches(checkerHeader, /^\s*#\s+(\d+)\s/gm)
+assert.ok(checkerCodes.length, 'checker documented exit list is missing')
+
+// The driver's documented list is its whole `Exit:` sentence, through the
+// period that ends it: every integer there is a returned code except the one
+// carry-only code it consumes.
+const driverDoc = readFileSync('ai/skills/universal/integrate/assets/drive-codex-cycle.sh', 'utf8')
+const driverExitSentence = (doc) => {
+  const start = doc.indexOf('Exit: checker codes (')
+  assert.ok(start >= 0, 'drive-cycle documented exit list is missing')
+  return doc.slice(start, doc.indexOf('.', start))
+}
+const driverExitCodes = (doc) => {
+  const sentence = driverExitSentence(doc)
+  const consumed = numericMatches(sentence, /carry-only (\d+) is consumed/g)
+  assert.deepEqual(consumed, [17], 'drive-cycle documents carry exit 17 as consumed')
+  return numericMatches(sentence.replace(/carry-only \d+ is consumed/, ''), /\b(\d+)\b/g)
+}
+const driverCodes = driverExitCodes(driverDoc)
+assert.match(driverExitSentence(driverDoc), /failed steps retain their nonzero status/)
+assert.ok(driverCodes.includes(11) && driverCodes.includes(16), 'driver must document propagated carry-check pending and transient exits')
+assert.ok(!driverCodes.includes(17), 'drive-cycle consumes carry exit 17 rather than returning it')
+for (const anchor of ['2 indeterminate', 'is consumed']) {
+  for (const wording of [', 99 Novel', '; 99 novel', ', 99 3rd']) {
+    const mutant = driverDoc.replace(anchor, `${anchor}${wording}`)
+    assert.notDeepEqual(sortCodes(driverExitCodes(mutant)), sortCodes(driverCodes), `driver oracle must read "${wording}" after "${anchor}"`)
+  }
+}
+
+// Only the `Exit codes:` block of the promotion header is the documented list;
+// the timeout arithmetic after it is prose, never an exit code.
+const promoteDoc = readFileSync('ai/skills/universal/integrate/assets/promote.sh', 'utf8')
+const promoteExitCodes = (doc) => {
+  const start = doc.indexOf('Exit codes:')
+  const end = doc.indexOf('# After mutation:', start)
+  assert.ok(start >= 0 && end > start, 'promotion documented exit list is missing')
+  return numericMatches(doc.slice(start, end), /\b(\d+)\b/g)
+}
+const promoteCodes = promoteExitCodes(promoteDoc)
+const promoteWithoutTen = promoteDoc.replace('10 gate failed (no mutation);', '')
+assert.notEqual(promoteWithoutTen, promoteDoc, 'promotion header documents exit 10')
+assert.ok(!promoteExitCodes(promoteWithoutTen).includes(10), 'promotion oracle must not read the timing prose as exit 10')
+
+// The chaining command documents its list in its `Exit codes:` header block.
+const advanceDoc = readFileSync('ai/skills/universal/dev-flow-support/assets/advance-to-integration.sh', 'utf8')
+const advanceExitCodes = (doc) => {
+  const start = doc.indexOf('# Exit codes:')
+  const end = doc.indexOf('set -euo pipefail', start)
+  assert.ok(start >= 0 && end > start, 'advance-to-integration documented exit list is missing')
+  return numericMatches(doc.slice(start, end), /^#\s+(\d+)\s/gm)
+}
+const advanceCodes = advanceExitCodes(advanceDoc)
+assert.ok(!advanceExitCodes(advanceDoc.replace('#   4  judgment', '#   x  judgment')).includes(4), 'advance-to-integration oracle reads each documented exit line')
+
+// The handoff driver documents its list the same way, in its own header.
+const handoffCodes = advanceExitCodes(readFileSync('ai/skills/universal/integrate/assets/drive-handoff.sh', 'utf8'))
+
+const documented = {
+  'advance-to-integration.sh': advanceCodes,
+  'drive-handoff.sh': handoffCodes,
+  'record-pass.sh': recordPassCodes,
+  'push-fix-round.sh': pushFixCodes,
+  'drive-codex-cycle.sh': driverCodes,
+  'promote.sh': promoteCodes,
+  'check-codex-cloud-review.sh': checkerCodes,
+}
+
+const expectedOutcomes = {
+  'advance-to-integration.sh': {
+    0: { outcome: 'progress', nextStage: 'integration', detail: 'Integration entered; run integrate/assets/drive-codex-cycle.sh, which waits for CI on this head before requesting the review.' },
+    2: { outcome: 'terminal-blocker' }, 3: { outcome: 'terminal-blocker' },
+    4: { outcome: 'judgment-needed', question: 'A confidence stage is still owed, no advance verdict binds this head, or the head moved since the gates ran', responsible: 'orchestrator' },
+    5: { outcome: 'terminal-blocker' },
+    10: { outcome: 'progress', nextStage: 'integration', detail: 'Integration entered; run integrate/assets/drive-codex-cycle.sh now: review_trigger requests the review with the push.' },
+    11: { outcome: 'progress', nextStage: 'integration', detail: 'Integration entered with no Codex review cycle owed (integration cap 0 or Codex not required); continue with the handoff check once CI concludes.' },
+  },
+  'drive-handoff.sh': {
+    0: { outcome: 'progress', nextStage: 'integration' }, 2: { outcome: 'terminal-blocker' },
+    10: { outcome: 'judgment-needed', question: 'The integrator result\'s findings need the owner before the handoff can continue', responsible: 'orchestrator' },
+    11: { outcome: 'waiting', event: 'the predicate the integrator result names', responsible: 'orchestrator', overdueAfterSeconds: 900 },
+    12: { outcome: 'retryable', maxAttempts: 2 }, 13: { outcome: 'terminal-blocker' },
+    14: { outcome: 'terminal-blocker' },
+  },
+  'record-pass.sh': {
+    0: { outcome: 'progress', nextStage: 'context' }, 2: { outcome: 'terminal-blocker' },
+    20: { outcome: 'progress', nextStage: 'context' },
+    21: { outcome: 'judgment-needed', question: 'record-pass diverged and needs adjudication', responsible: 'orchestrator' },
+    22: { outcome: 'terminal-blocker' },
+    23: { outcome: 'judgment-needed', question: 'record-pass awaits adjudication', responsible: 'orchestrator' },
+    24: { outcome: 'waiting', event: 'record-pass completion', responsible: 'stage owner', overdueAfterSeconds: 900 },
+    25: { outcome: 'progress', nextStage: 'context' },
+  },
+  'push-fix-round.sh': {
+    0: { outcome: 'progress', nextStage: 'context' }, 2: { outcome: 'terminal-blocker' },
+    3: { outcome: 'terminal-blocker' }, 4: { outcome: 'retryable', maxAttempts: 2 },
+    5: { outcome: 'terminal-blocker' },
+  },
+  'drive-codex-cycle.sh': {
+    0: { outcome: 'progress', nextStage: 'integration' }, 2: { outcome: 'terminal-blocker' },
+    10: { outcome: 'judgment-needed', question: 'Codex cloud review returned findings', responsible: 'orchestrator' },
+    11: { outcome: 'waiting', event: 'Codex cloud review completion', responsible: 'integrator', overdueAfterSeconds: 900 },
+    12: { outcome: 'retryable', maxAttempts: 2 }, 13: { outcome: 'terminal-blocker' },
+    14: { outcome: 'terminal-blocker' }, 15: { outcome: 'terminal-blocker' },
+    16: { outcome: 'retryable', maxAttempts: 2 }, 18: { outcome: 'retryable', maxAttempts: 2 },
+    19: { outcome: 'terminal-blocker' },
+  },
+  'promote.sh': {
+    0: { outcome: 'handoff-complete', destination: 'orchestrator' }, 10: { outcome: 'terminal-blocker' },
+    11: { outcome: 'terminal-blocker' },
+    12: { outcome: 'progress', nextStage: 'integration', detail: 'Run a fresh readiness audit of the already-promoted head before reporting handoff complete.' },
+    13: { outcome: 'terminal-blocker' }, 14: { outcome: 'terminal-blocker' },
+    15: { outcome: 'terminal-blocker' }, 16: { outcome: 'terminal-blocker' },
+    17: { outcome: 'terminal-blocker' },
+  },
+  'check-codex-cloud-review.sh': {
+    0: { outcome: 'progress', nextStage: 'integration' }, 2: { outcome: 'terminal-blocker' },
+    10: { outcome: 'judgment-needed', question: 'Codex cloud review returned findings', responsible: 'orchestrator' },
+    11: { outcome: 'waiting', event: 'Codex cloud review completion', responsible: 'integrator', overdueAfterSeconds: 900 },
+    12: { outcome: 'retryable', maxAttempts: 2 }, 13: { outcome: 'terminal-blocker' },
+    14: { outcome: 'terminal-blocker' }, 15: { outcome: 'terminal-blocker' },
+    16: { outcome: 'retryable', maxAttempts: 2 }, 17: { outcome: 'progress', nextStage: 'integration' },
+    18: { outcome: 'retryable', maxAttempts: 2 }, 19: { outcome: 'terminal-blocker' },
+  },
+}
+
+// Constraint: completeness is based on the primitive documentation, not a
+// second hand-maintained inventory. Missing and extra table rows both fail.
+for (const [tool, codes] of Object.entries(documented)) {
+  assert.deepEqual(sortCodes(Object.keys(table[tool]).map(Number)), sortCodes(codes), `${tool} table differs from documented exits`)
+  assert.deepEqual(sortCodes(Object.keys(expectedOutcomes[tool]).map(Number)), sortCodes(codes), `${tool} expectation table differs from documented exits`)
+}
+
+for (const [tool, rows] of Object.entries(expectedOutcomes)) {
+  for (const [code, expectedOutcome] of Object.entries(rows)) {
+    if (expectedOutcome.outcome !== 'progress') continue
+    const stages = expectedOutcome.nextStage === 'context' ? ['review', 'security'] : [expectedOutcome.nextStage]
+    for (const nextStage of stages) {
+      const output = mapStageExit(tool, Number(code), { ...context, nextStage })
+      assert.equal(output.next_action.stage, nextStage, `${tool}:${code} maps to expected next stage ${nextStage}`)
+    }
+  }
+}
+
+// Without a contextual stage, every fixed progress row still returns its own
+// stage and exactly the three named run-dependent rows refuse.
+const contextualRows = []
+for (const [tool, rows] of Object.entries(expectedOutcomes)) {
+  for (const [code, expectedOutcome] of Object.entries(rows)) {
+    if (expectedOutcome.outcome !== 'progress') continue
+    if (expectedOutcome.nextStage === 'context') {
+      assert.throws(() => mapStageExit(tool, Number(code), context), TypeError, `${tool}:${code} refuses without a contextual stage`)
+      contextualRows.push(`${tool}:${code}`)
+    } else {
+      let ownStage
+      try { ownStage = mapStageExit(tool, Number(code), context).next_action.stage } catch { ownStage = undefined }
+      assert.equal(ownStage, expectedOutcome.nextStage, `${tool}:${code} returns its own stage without context`)
+    }
+  }
+}
+assert.deepEqual(contextualRows.sort(), ['push-fix-round.sh:0', 'record-pass.sh:0', 'record-pass.sh:20', 'record-pass.sh:25'],
+  'only the documented progress rows take a contextual stage')
+
+// Constraint: every progress row owns a stage; only explicitly run-dependent
+// rows use the validated contextual stage and refuse absent or invalid context.
+for (const [tool, rows] of Object.entries(table)) {
+  for (const [code, specification] of Object.entries(rows)) {
+    if (specification.outcome !== 'progress') continue
+    if (specification.stageFromContext) {
+      assert.throws(() => mapStageExit(tool, Number(code), context), TypeError)
+      assert.throws(() => mapStageExit(tool, Number(code), { ...context, nextStage: 'bogus' }), TypeError)
+      assert.equal(mapStageExit(tool, Number(code), { ...context, nextStage: 'review' }).next_action.stage, 'review')
+    } else {
+      assert.ok(['implement', 'verify', 'challenge', 'review', 'security', 'integration'].includes(specification.stage), `${tool}:${code} progress row lacks its own stage`)
+    }
+  }
+}
+
+assert.equal(mapStageExit('record-pass.sh', 20, { ...context, nextStage: 'review' }).next_action.stage, 'review')
+assert.equal(mapStageExit('record-pass.sh', 20, { ...context, nextStage: 'security' }).next_action.stage, 'security')
+assert.throws(() => mapStageExit('record-pass.sh', 20, context), TypeError)
+assert.equal(mapStageExit('push-fix-round.sh', 0, { ...context, nextStage: 'review' }).next_action.stage, 'review')
+assert.equal(mapStageExit('push-fix-round.sh', 0, { ...context, nextStage: 'security' }).next_action.stage, 'security')
+assert.throws(() => mapStageExit('push-fix-round.sh', 0, context), TypeError)
+
+// Constraint: the recorder's stop states and an already-recorded promotion
+// never become ordinary completion or caller approval requests.
+assert.equal(mapStageExit('record-pass.sh', 21, context).outcome, 'judgment-needed')
+assert.equal(mapStageExit('record-pass.sh', 22, context).outcome, 'terminal-blocker')
+assert.equal(mapStageExit('record-pass.sh', 23, context).outcome, 'judgment-needed')
+assert.equal(mapStageExit('record-pass.sh', 24, context).outcome, 'waiting')
+assert.notEqual(mapStageExit('record-pass.sh', 21, context).next_action.question, mapStageExit('record-pass.sh', 23, context).next_action.question)
+const copiedRun = mapStageExit('record-pass.sh', 22, { ...context, run: { ...context.run, ignored: true } })
+assert.deepEqual(copiedRun.run, context.run)
+assert.notEqual(copiedRun.run, context.run)
+const alreadyPromoted = mapStageExit('promote.sh', 12, context)
+assert.equal(alreadyPromoted.outcome, 'progress')
+assert.equal(alreadyPromoted.next_action.stage, 'integration')
+assert.notEqual(laneStateForOutcome(alreadyPromoted.outcome), 'handoff')
+assert.equal(mapStageExit('promote.sh', 10, context).outcome, 'terminal-blocker')
+assert.equal(mapStageExit('promote.sh', 16, context).outcome, 'terminal-blocker')
+assert.ok(Object.values(table['promote.sh']).every((specification) => specification.outcome !== 'retryable'), 'no promote exit is retryable')
+
+// Fixed continuation rows have no global or caller-supplied next-stage escape
+// hatch; only rows marked run-dependent consume context.nextStage.
+globalThis.nextStage = 'security'
+assert.throws(() => mapStageExit('record-pass.sh', 20, context), TypeError)
+delete globalThis.nextStage
+assert.equal(mapStageExit('promote.sh', 12, { ...context, nextStage: 'review' }).next_action.stage, 'integration')
+
+// Constraint: retry rows use a validated caller attempt. They are retryable
+// before the documented bound, block when it is spent, and reject an overflow.
+const retryFirst = mapStageExit('check-codex-cloud-review.sh', 12, { ...context, attempt: 1 })
+assert.equal(retryFirst.outcome, 'retryable')
+assert.equal(retryFirst.next_action.max_attempts, 2)
+assert.equal(mapStageExit('check-codex-cloud-review.sh', 12, { ...context, attempt: 2 }).outcome, 'terminal-blocker')
+assert.throws(() => mapStageExit('check-codex-cloud-review.sh', 12, { ...context, attempt: 3 }), TypeError)
+assert.throws(() => mapStageExit('check-codex-cloud-review.sh', 12, context), TypeError)
+assert.equal(mapStageExit('check-codex-cloud-review.sh', 12, { ...context, attempt: 1, retryKey: '' }).next_action.retry_key, 'check-codex-cloud-review.sh:12')
+assert.equal(mapStageExit('record-pass.sh', 24, { ...context, event: '', responsible: '', overdueAfterSeconds: 0 }).next_action.event, 'record-pass completion')
+assert.equal(mapStageExit('record-pass.sh', 24, { ...context, event: '', responsible: '', overdueAfterSeconds: 0 }).next_action.overdue_after_seconds, 900)
+assert.equal(mapStageExit('record-pass.sh', 21, { ...context, question: '', responsible: '' }).next_action.question, 'record-pass diverged and needs adjudication')
+assert.equal(mapStageExit('promote.sh', 0, { ...context, destination: '' }).next_action.destination, 'orchestrator')
+assert.ok(mapStageExit('unknown', 0, { ...context, reason: '' }).next_action.reason.length > 0)
+
+// Constraint: push propagates the broker's declared statuses, while the
+// driver derives every returned checker row from the script's own exit list.
+assert.equal(mapStageExit('push-fix-round.sh', 4, { ...context, attempt: 1 }).outcome, 'retryable')
+assert.equal(mapStageExit('drive-codex-cycle.sh', 18, { ...context, attempt: 1 }).outcome, 'retryable')
+assert.equal(Object.hasOwn(table['drive-codex-cycle.sh'], 17), false)
+for (const code of driverCodes) {
+  const driverContext = table['drive-codex-cycle.sh'][code].outcome === 'retryable' ? { ...context, attempt: 1 } : context
+  const checkerContext = table['check-codex-cloud-review.sh'][code].outcome === 'retryable' ? { ...context, attempt: 1 } : context
+  assert.equal(mapStageExit('drive-codex-cycle.sh', code, driverContext).outcome, mapStageExit('check-codex-cloud-review.sh', code, checkerContext).outcome)
+}
+
+for (const [tool, codes] of Object.entries(documented)) {
+  for (const code of sortCodes(codes)) {
+    const expectedOutcome = expectedOutcomes[tool][code]
+    const mappedContext = {
+      ...context,
+      ...(expectedOutcome.nextStage ? { nextStage: expectedOutcome.nextStage === 'context' ? 'review' : expectedOutcome.nextStage } : {}),
+      ...(expectedOutcome.maxAttempts ? { attempt: 1 } : {}),
+    }
+    const output = mapStageExit(tool, code, mappedContext)
+    assert.equal(output.outcome, expectedOutcome.outcome, `${tool}:${code} maps to its expected outcome`)
+    if (expectedOutcome.maxAttempts) assert.equal(output.next_action.max_attempts, expectedOutcome.maxAttempts, `${tool}:${code} retry bound matches its expected maximum`)
+    const mappedFields = {
+      question: output.next_action.question, event: output.next_action.event,
+      responsible: output.next_action.responsible, overdueAfterSeconds: output.next_action.overdue_after_seconds,
+      destination: output.next_action.destination, detail: output.detail,
+    }
+    for (const [field, value] of Object.entries(mappedFields)) {
+      assert.equal(value, expectedOutcome[field], `${tool}:${code} ${field} matches its pinned value`)
+    }
+    assert.deepEqual(mapStageExit(`ai/skills/universal/assets/${tool}`, code, mappedContext), output, `${tool}:${code} maps the same through a path-qualified tool name`)
+    const file = `${process.env.TEST_TMP}/stage-outcome-${tool}-${code}.json`
+    writeFileSync(file, JSON.stringify(output))
+    const result = spawnSync(process.execPath, ['./ai/skills/universal/dev-flow-support/assets/validate-result-schemas.mjs', 'stage-outcome', file], { encoding: 'utf8' })
+    assert.equal(result.status, 0, `${tool}:${code} mapping invalid: ${result.stderr}`)
+  }
+}
+assert.equal(mapStageExit('unknown', 0, context).outcome, 'terminal-blocker')
+assert.equal(mapStageExit('promote.sh', 999, context).outcome, 'terminal-blocker')
+assert.equal(mapStageExit('check-codex-cloud-review.sh', [12], context).outcome, 'terminal-blocker')
+assert.equal(mapStageExit('check-codex-cloud-review.sh', Object.create({ toString: () => '12' }), context).outcome, 'terminal-blocker')
+assert.throws(() => mapStageExit(['check-codex-cloud-review.sh'], 12, context), TypeError)
+assert.throws(() => mapStageExit('check-codex-cloud-review.sh', 0, { ...context, run: true }), TypeError)
+const expected = {
+  progress: 'working', waiting: 'working', 'judgment-needed': 'decision-request',
+  'approval-blocked': 'blocked', retryable: 'working',
+  'terminal-blocker': 'blocked', 'handoff-complete': 'handoff',
+}
+const laneStatusSchema = JSON.parse(readFileSync('ai/schemas/lane-status.schema.json', 'utf8'))
+for (const [outcome, state] of Object.entries(expected)) {
+  assert.equal(laneStateForOutcome(outcome), state, `projection for ${outcome}`)
+  assert.ok(laneStatusSchema.properties.state.enum.includes(state), `projected ${outcome} state is in lane-status enum`)
+}
+for (const outcome of ['constructor', 'toString', '__proto__']) assert.equal(laneStateForOutcome(outcome), 'blocked', `inherited name ${outcome}`)
+for (const outcome of [['progress'], { toString() { return 'progress' } }, new String('waiting')]) {
+  assert.equal(laneStateForOutcome(outcome), 'blocked', 'non-string outcomes fail closed')
+}
+assert.equal(laneStateForOutcome('unknown'), 'blocked')
+const stageOutcomeSchema = JSON.parse(readFileSync('ai/schemas/stage-outcome.schema.json', 'utf8'))
+const outcomeKinds = stageOutcomeSchema.properties.outcome.enum
+assert.deepEqual(Object.keys(expected).sort(), [...outcomeKinds].sort(), 'projection map keys equal the schema outcome enum')
+const validFixtureNames = readdirSync('ai/schemas/fixtures/stage-outcome/valid').filter((name) => name.endsWith('.json'))
+const validOutcomes = validFixtureNames.map((name) => JSON.parse(readFileSync(`ai/schemas/fixtures/stage-outcome/valid/${name}`, 'utf8')).outcome)
+assert.equal(new Set(validOutcomes).size, validOutcomes.length, 'valid fixture outcomes are distinct')
+assert.deepEqual([...validOutcomes].sort(), [...outcomeKinds].sort(), 'valid fixture outcomes equal the schema enum')
+const nextActionKinds = stageOutcomeSchema.properties.next_action.oneOf.map((branch) => branch.properties.kind.const)
+const invalidFixtureNames = readdirSync('ai/schemas/fixtures/stage-outcome/invalid').filter((name) => name.endsWith('.json'))
+for (const branch of nextActionKinds) {
+  for (const defect of ['missing-required-field', 'unknown-outcome', 'bad-head', 'extra-property']) {
+    const name = `${branch}-${defect}`
+    assert.ok(readdirSync('ai/schemas/fixtures/stage-outcome/invalid').includes(`${name}.json`), `invalid fixture exists: ${name}`)
+    assert.ok(readdirSync('ai/schemas/fixtures/stage-outcome/invalid').includes(`${name}.reason`), `isolating reason exists: ${name}`)
+  }
+}
+for (const name of invalidFixtureNames) {
+  const kind = nextActionKinds.find((candidate) => name.startsWith(`${candidate}-`))
+  if (kind) {
+    const fixture = JSON.parse(readFileSync(`ai/schemas/fixtures/stage-outcome/invalid/${name}`, 'utf8'))
+    assert.equal(fixture.next_action.kind, kind, `${name} next_action kind matches filename prefix`)
+  }
+}
+const validatorSource = readFileSync('ai/skills/universal/dev-flow-support/assets/validate-result-schemas.mjs', 'utf8')
+const usageBlock = validatorSource.slice(validatorSource.indexOf('function usage()'), validatorSource.indexOf('// resolveSchemasDir'))
+assert.match(usageBlock, /usage: validate-result-schemas\.mjs <[^']*stage-outcome[^']*> <file>/, 'stage-outcome appears in validator usage string')
+const validatorHeader = validatorSource.slice(0, validatorSource.indexOf('function usage()'))
+assert.match(validatorHeader, /kind: .*stage-outcome/, 'stage-outcome appears in validator header comment')
+const skillSource = readFileSync('ai/skills/universal/dev-flow-support/SKILL.md', 'utf8')
+const assetTableStart = skillSource.indexOf('## Assets')
+const assetTableEnd = skillSource.indexOf('\n## ', assetTableStart + 1)
+const assetTable = skillSource.slice(assetTableStart, assetTableEnd)
+assert.match(assetTable, /\| `assets\/lib\/stage-outcome\.mjs` \|/, 'stage-outcome appears in the SKILL.md asset-table row')
+assert.match(assetTable, /\| `assets\/validate-result-schemas\.mjs` \|[^\n]*stage-outcome/, 'validator asset-table row lists stage-outcome')
+const sourceTruthIntro = skillSource.match(/ai\/schemas\/`\s+in\s+harmon-devkit\s+remains\s+the\s+authoring\s+source\s+of\s+truth:[\s\S]*?task\s+`?test:schema-parity`?\s+fails\s+the\s+build\s+when\s+the\s+two\s+diverge\./)
+const stablePathIntro = skillSource.match(/A\s+consumer\s+that\s+\*also\*\s+wants\s+the\s+schemas\s+at\s+a\s+stable\s+top-level\s+path[\s\S]*?does\s+not\s+depend\s+on\s+it\./)
+const contractHeading = skillSource.indexOf('### Stage outcome contract')
+assert.ok(sourceTruthIntro && sourceTruthIntro.index < contractHeading, 'first original schema intro precedes subsection')
+assert.ok(stablePathIntro && stablePathIntro.index < contractHeading, 'second original schema intro precedes subsection')
+assert.match(skillSource, /copy\s+`next_action\.question`\s+to\s+lane-status\s+`request_id`\s+only\s+when\s+it\s+contains\s+no\s+carriage\s+return\s+or\s+line\s+feed\s+and\s+at\s+least\s+one\s+non-whitespace\s+character/, 'judgment request id grammar is documented')
+const judgmentFixture = JSON.parse(readFileSync('ai/schemas/fixtures/stage-outcome/valid/judgment-needed.json', 'utf8'))
+for (const [suffix, question, expectedStatus] of [
+  ['valid', judgmentFixture.next_action.question, 0],
+  ['multiline', 'first line\nsecond line', 1],
+  ['trailing-line-feed', 'Review this?\n', 1],
+  ['blank', '   ', 1],
+]) {
+  const status = { state: 'decision-request', seq: 1, stage: 'implement', round: 1,
+    head: context.head, updated_at: '2026-11-15T00:00:00Z', summary: 'judgment request', request_id: question }
+  const file = `${process.env.TEST_TMP}/judgment-${suffix}.json`
+  writeFileSync(file, JSON.stringify(status))
+  const result = spawnSync(process.execPath, ['./ai/skills/universal/dev-flow-support/assets/validate-result-schemas.mjs', 'lane-status', file], { encoding: 'utf8' })
+  assert.equal(result.status, expectedStatus, `${suffix} judgment request_id validation`)
+}
+const unmappedAction = JSON.parse(readFileSync('ai/schemas/fixtures/stage-outcome/invalid/unmapped-next-action.json', 'utf8'))
+assert.ok(unmappedAction.evidence.length > 0, 'unmapped-next-action fixture has valid evidence')
+NODE
+echo 'PASS: stage outcome mapper, retry bounds, documented completeness, and lane-state projection'
+
+# harmon-devkit#1897 — the finite-collection record. The corpus above carries
+# the six named cases as fixtures; this table mutates those fixtures once per
+# remaining rule, so each rule is rejected for its own reason and the two
+# permissive directions stay accepted. `next_action` is the one field whose
+# shape the role schema leaves to the validator, which checks it against
+# stage-outcome.schema.json itself. Row: label, base fixture, mutation,
+# expected rejection fragment (null = must validate).
+TEST_TMP="$test_tmp" node --input-type=module - <<'NODE'
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { readFileSync, writeFileSync } from 'node:fs'
+
+const valid = 'ai/schemas/fixtures/result.integrator.schema/valid'
+const validator = 'ai/skills/universal/dev-flow-support/assets/validate-result-schemas.mjs'
+const collection = (doc) => doc.payload.collection
+const rows = [
+  ['a pending check must be named', 'collection-late-finding', (doc) => { doc.payload.checks[0].bucket = 'pending' }, 'must name ci-pending'],
+  ['a cycle inside its window must be named', 'collection-late-finding', (doc) => {
+    doc.payload.finder_cycles = [{ finder: 'coderabbit-cloud', head: doc.head, cycle: 1, attempt: 1, exit_code: 11 }]
+  }, 'must name review-pending'],
+  ['an owed reply must be named', 'collection-late-finding', (doc) => { collection(doc).incomplete = ['activity-moved'] }, 'must name replies-owed'],
+  ['a missing snapshot value must be named', 'collection-late-finding', (doc) => { delete collection(doc).snapshot.activity }, 'must name read-failed'],
+  ['a complete collection cannot lack a snapshot value', 'collection-clean-stable-head', (doc) => { delete collection(doc).snapshot.head }, 'must name read-failed'],
+  ['head-moved over an unmoved head is a contradiction', 'collection-head-moved', (doc) => { collection(doc).snapshot.head = doc.head }, 'names head-moved, but snapshot.head equals the envelope head'],
+  ['a retry is attempt 1 of the one bounded retry', 'collection-activity-moved', (doc) => { collection(doc).next_action.attempt = 2 },
+    'a retry is the one bounded retry (attempt 1 of max_attempts 2)'],
+  ['a failed read must wait', 'collection-read-failed', (doc) => {
+    collection(doc).next_action = { kind: 'retry', retry_key: 'integrator-collection', attempt: 1, max_attempts: 2 }
+  }, 'must be "wait" when a pending result names ci-pending, review-pending or read-failed'],
+  ['a failed read beside moved activity must still wait', 'collection-activity-moved', (doc) => { collection(doc).incomplete.push('read-failed') },
+    'must be "wait" when a pending result names ci-pending, review-pending or read-failed'],
+  ['a pending review beside moved activity must wait', 'collection-activity-moved', (doc) => {
+    doc.payload.finder_cycles = [{ finder: 'coderabbit-cloud', head: doc.head, cycle: 1, attempt: 1, exit_code: 11 }]
+    collection(doc).incomplete.push('review-pending')
+  }, 'must be "wait" when a pending result names ci-pending, review-pending or read-failed'],
+  ['a blocked result is never a complete collection', 'collection-blocked-findings', (doc) => {
+    Object.assign(collection(doc), { complete: true, incomplete: [] })
+    collection(doc).snapshot.activity = 'a'.repeat(64)
+  }, 'complete: must be false when the envelope status is blocked'],
+  ['a findings result that names a failed read keeps its own action', 'collection-late-finding', (doc) => {
+    doc.payload.finder_cycles = [{ finder: 'coderabbit-cloud', head: doc.head, cycle: 1, attempt: 1, exit_code: 16 }]
+    collection(doc).incomplete.push('read-failed')
+  }, null],
+  ['a findings result that is not blocked asks for judgment', 'collection-late-finding', (doc) => {
+    collection(doc).next_action = { kind: 'stop', reason: 'stopped' }
+  }, 'must be "request-judgment" for a findings verdict that is not blocked'],
+  ['a cycle that returned findings still demands them', 'collection-clean-stable-head', (doc) => {
+    doc.payload.codex_cycle.exit_code = 10; doc.payload.verdict = 'pending'; delete doc.payload.applied_dispositions
+    Object.assign(collection(doc), { complete: false, incomplete: ['activity-moved'],
+      next_action: { kind: 'retry', retry_key: 'integrator-collection', attempt: 1, max_attempts: 2 } })
+  }, 'must be "findings" when codex_cycle.exit_code is 10'],
+  ['next_action keeps the stage-outcome shape', 'collection-clean-stable-head', (doc) => { delete collection(doc).next_action.stage }, 'next_action: must match exactly one schema in oneOf'],
+  ['an escalation cannot continue', 'collection-head-moved', (doc) => { collection(doc).next_action = { kind: 'continue', stage: 'integration' } }, 'next_action.kind: must equal "stop"'],
+  ['complete forbids a named predicate', 'collection-late-finding', (doc) => { collection(doc).complete = true }, 'incomplete: must contain at most 0 item(s)'],
+  ['activity that moved beside a finding is accepted', 'collection-late-finding', (doc) => { collection(doc).incomplete.push('activity-moved') }, null],
+  ['an unbound snapshot beside a clean cycle is pending', 'collection-clean-stable-head', (doc) => {
+    doc.payload.verdict = 'pending'
+    Object.assign(collection(doc), { complete: false, incomplete: ['activity-moved'],
+      next_action: { kind: 'retry', retry_key: 'integrator-collection', attempt: 1, max_attempts: 2 } })
+  }, null],
+  ['a clean cycle is still never pending without that record', 'collection-clean-stable-head', (doc) => {
+    doc.payload.verdict = 'pending'
+    delete doc.payload.collection
+  }, 'must not be "pending" when codex_cycle.exit_code is 0'],
+  ['a result without the record still validates', 'collection-clean-stable-head', (doc) => { delete doc.payload.collection }, null],
+]
+for (const [label, base, mutate, expected] of rows) {
+  const doc = JSON.parse(readFileSync(`${valid}/${base}.json`, 'utf8'))
+  mutate(doc)
+  const file = `${process.env.TEST_TMP}/collection-case.json`
+  writeFileSync(file, JSON.stringify(doc))
+  const result = spawnSync(process.execPath, [validator, 'integrator', file], { encoding: 'utf8' })
+  const output = `${result.stdout}${result.stderr}`
+  if (expected === null) assert.equal(result.status, 0, `${label}: ${output}`)
+  else {
+    assert.notEqual(result.status, 0, `${label}: expected a rejection`)
+    assert.ok(output.includes(expected), `${label}: rejected for the wrong reason: ${output}`)
+  }
+}
+console.log(`PASS: the finite-collection record holds its ${rows.length} rule rows (harmon-devkit#1897)`)
+NODE

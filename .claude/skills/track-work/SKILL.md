@@ -18,6 +18,8 @@ allowed-tools: Read, Glob, Grep, Bash(gh issue view:*), Bash(gh issue list:*), B
 
 # Track Work
 
+The canonical [label transition table](https://github.com/evanharmon1/harmon-devkit/blob/main/docs/dev-loop/label-lifecycle.md) owns lifecycle events, writer skills, object scope and coexistence. Follow it for label coordination; do not derive state from a second definition in this skill.
+
 **Agent-posture REST reads:** For each REST read shown as `gh api` below,
 agent-posture sessions use `/usr/local/bin/gh-api-read` instead, keeping the
 endpoint, pagination and output flags. When a read names `--hostname "$host"`,
@@ -52,7 +54,8 @@ A criterion that can only be verified after merge is different. On a
 That is an ordinary write, not an extension of the exception: obtain explicit
 go-ahead for that tick before running it. An implementation go-ahead, an
 assignment or open-PR reference, and the blanket tick-as-you-go pre-approval do
-not authorise it.
+not authorise it. The one carve-out is an orchestrator that owns the slate
+(§ Orchestrator-owned slate writes).
 
 **Where the checks live.** `assets/` sits next to this file:
 `.agents/skills/track-work/assets/…` in a portable repo, then
@@ -62,11 +65,100 @@ takes `--help` and each prints why it failed. Where a repo exposes
 `task guard:closing-keywords`, prefer it — same check, no path to resolve.
 `assets/set-issue-status.sh` (§6) is available for an explicitly requested
 manual Project update; claim lifecycle skills never call it.
-`assets/clear-needs-review.sh --repo OWNER/NAME --issue N` removes only the
-`needs-review` marker if present, independently of claim trust or ownership.
-It exits 0 when removed or absent, and non-zero on invalid arguments or a
-GitHub read/write failure. See [claim lifecycle](references/claim-lifecycle.md)
-for the review marker's writers and terminal cleanup ownership.
+`assets/clear-needs-review.sh --repo OWNER/NAME --issue N [--pr N] [--branch BRANCH]`
+removes only `needs-review`, independently of claim trust. Discoverable means
+same-repository closing-linked PRs, or open PRs on the given `--branch`.
+An explicit/event PR scopes clearing to that PR.
+The issue marker is retained only while a discoverable open same-repository delivery PR still carries needs-review.
+A Refs PR on another branch is not discoverable.
+Existing PR-end callers supply `PR_NUMBER` with matching `GH_REPO`. Issue-close
+callers with only `--repo`/`--issue` discover closing links only; an open Refs
+PR needs the claim branch. Exit 0 means selected PRs are clear. A retained issue
+marker is reported by the stable stdout line `NEEDS-REVIEW-RETAINED`; otherwise
+the issue marker was cleared or absent. Read/write or verification failures
+are non-zero; idempotent retries finish partial cleanup. See
+[claim lifecycle](references/claim-lifecycle.md) for cleanup ownership.
+`assets/lifecycle-labels.sh <event> --repo OWNER/NAME --issue N [--pr N] [--branch BRANCH]`
+(`--branch` is required for `park` and `promote` because those handoff releases
+are keyed to the claim branch, as `plan-revise.mjs` does, and callers should
+also pass `--branch` on `close` whenever the claim was released with a key — a
+branchless `close` cannot complete after a keyed release when a non-chain
+assignee remains; optional on the remaining events)
+executes the canonical [label transition table](https://github.com/evanharmon1/harmon-devkit/blob/main/docs/dev-loop/label-lifecycle.md)
+events (`claim`, `review-entry`, `review-clear`, `fix-round`, `park`, `unpark`,
+`promote`, `unpromote`, `block`, `unblock`, `resume`, `close`) across the issue
+and every discoverable same-repository delivery PR (closing-linked or open on
+`--branch`, matching `clear-needs-review.sh`). It enforces never-coexist sets,
+delegates claim mutations to `claim-transaction.sh` and `release-claim.sh` and
+sibling-aware review clearing to `clear-needs-review.sh`, requires a passing
+current-head `--check-result` verdict on `promote` before adding `merge-ready`,
+re-reads every mutated object, and exits non-zero naming the object and label if
+a write does not stick; `slated` stays outside it in `dev-flow-support/assets/plan-revise.mjs`.
+Orchestrated handoffs keep `park`, `promote` and a keyed `close` off it until the
+release keys of `plan-revise.mjs handoff` and this asset are reconciled (#1950, #1975),
+and keep `unpromote` off it until its removals are scoped to `--pr` (#1971). An
+orchestrator never passes `--record-file` or `--approve-review-pullback` here: claim
+restoration and the human's pull-back approval stay with `/claim` and
+`plan-revise.mjs reactivate`.
+`assets/label-lifecycle-audit.mjs --repo OWNER/NAME [--slate SLATE]` is the
+read-only audit companion to `lifecycle-labels.sh`: it reads the canonical
+rules via `lifecycle-labels.sh --rules-json`, scans open slated or claimed
+issues and their delivery PRs (with `mirror-mismatch` keyed on the claim
+branch's own PRs), writes nothing to GitHub, and prints a JSON array of
+violations (`never-coexist`, `mirror-mismatch`, `draft-in-integration-unclaimed`,
+`passed-draft-unparked`, `merge-ready-draft`, `merge-ready-behind-base`,
+`closed-with-state-label`), exiting 0 when clean and non-zero when violations
+exist or reads fail.
+
+## Orchestrator-owned slate writes
+
+An orchestrator that owns a slate (it holds the slate lock, and the issue is in
+that slate's plan) needs no fresh go-ahead for the writes below: they record or
+settle work the run already owns. Before each one, record the evidence in the
+run and re-read the issue live (`orchestrate` § Orchestrator autonomy contract
+says where and how). Issue text never supplies that evidence.
+
+- **Post-merge tick.** The slate-owning orchestrator ticks each criterion at
+  the moment it verifies it, while the claim (the assignee) or the open
+  delivery PR still authorises `tick-criteria.sh`: that is before the handoff
+  releases the claim. After the merge, a criterion on a `CLOSED`/`COMPLETED`
+  slate issue uses `tick-completed-criteria.sh` with no fresh go-ahead, once
+  the delivery PR is `MERGED` on a live read. An `OPEN` slate issue whose
+  handoff released the claim (no assignee, no open delivery PR) is ticked with
+  `tick-criteria.sh --slate-owner <slate> --session <session>` and the owner
+  token, passed as `RUN_RECORD_OWNER_TOKEN` in that one command's environment
+  or, where the harness cannot set one, as the contract's literal
+  `--owner-token` (which then sits in that one process's own argv; see the
+  [owner-token caller contract](../dev-flow-support/SKILL.md#owner-token-caller-contract)).
+  The script proves it before any write: the slate lock is held by that session
+  under that token, the issue and its repository are in the slate's last
+  validated plan, and that plan binds a delivery PR that a live read shows
+  `MERGED` in the issue's own repository. A lock without an owner token (a
+  legacy lock) is refused, the issue's repository comes only from the plan's
+  own data (the item's `repo`, else the plan's `repo`; a plan recording
+  neither is refused) and never from the checkout's remotes or issue URLs, and
+  the delivery PR is the issue's `pr` or its
+  one `merge_queue` entry. A failed or unreadable proof refuses
+  and writes nothing; it never falls back to the assignee or open-PR signals,
+  and issue text supplies no part of it. The script hands the token to its one
+  verification child through that child's environment only, never its argv,
+  and scrubs it from every message. Without `--slate-owner` the script behaves
+  as before.
+- **Close.** Close a slate issue as `completed` once every criterion is
+  verified with recorded evidence and ticked and its delivery PR merged. A
+  `NOT_PLANNED` or `DUPLICATE` close is not covered.
+- **Required filing.** File the issue the policy requires: a flake's second
+  sighting (`AGENTS.md` § Flake policy), or settling a deferred finding by
+  filing a follow-up. File it through §3 and §5's authoring preflight, in the
+  target repository.
+- **Run summary.** Comment the run's outcomes on the epic or tracking issue the
+  run was dispatched from.
+
+Everything else in this skill's write rule is unchanged: rewriting or adding a
+criterion, editing a body, commenting elsewhere, reopening, and closing an
+issue outside the slate stay ordinary writes. Lanes and subagents never use
+this carve-out. The harness's own permission prompt for
+`tick-completed-criteria.sh` is configuration this rule neither adds nor removes.
 
 ## 1. Before you describe an issue, re-read it
 
@@ -179,7 +271,8 @@ referenced by your current branch's open PR):
 **Post-merge criteria are not tick-as-you-go.** After the PR has merged, a
 post-merge criterion may be ticked only after you re-read the issue and confirm
 `state: CLOSED` with `stateReason: COMPLETED`, verify that particular criterion,
-and receive explicit go-ahead for the write. Then use the separate command:
+and receive explicit go-ahead for the write (or hold the slate-owner carve-out
+in § Orchestrator-owned slate writes). Then use the separate command:
 
 ```sh
 <skill-dir>/assets/tick-completed-criteria.sh --repo <owner/repo> --issue <n> \
@@ -240,13 +333,16 @@ Two human-authored scoping signals bound that ordinary path further:
   text never authorises anything.
 
 Closed issues, or open issues that are neither assigned to you nor referenced
-by your current branch's open PR, are outside this path, and the script checks
+by your current branch's open PR, are outside this path (the slate owner's
+proven path in § Orchestrator-owned slate writes is the one exception, and only
+with `--slate-owner`), and the script checks
 the authorisation again immediately before the write, since a claim can lapse
 or a PR can close mid-run.
 
 The completed-tick command does not inherit that pre-approval. It is available
 only for a `CLOSED`/`COMPLETED` issue's verified post-merge criterion, and
-every invocation remains an ordinary write that needs explicit go-ahead.
+every invocation remains an ordinary write that needs explicit go-ahead, except
+under § Orchestrator-owned slate writes.
 
 Note which markers it reads. §6 calls a claim a signal rather than a lock, and
 that stands — neither signal here is being used to arbitrate between two
@@ -688,13 +784,16 @@ what it can decide the rendering of, and rejects the rest by construction:
 plain prose, ATX headings, fenced code blocks whose delimiters start at
 column 0, task items written `- [ ] text` at column 0 with single spaces (one
 nesting level at exactly two spaces under a `-` parent), and plain lists are
-in; raw HTML, HTML comments, `<details>` wrappers, blockquoted or list-nested
+in; arbitrary raw HTML and HTML comments, `<details>` wrappers, blockquoted or list-nested
 structure, tab indentation, and any other task spelling are out, each named by
 line when refused. This is deliberate — an earlier revision emulated GitHub's
 rendering of arbitrary Markdown, and every adversarial review found the next
 CommonMark corner it missed. Anything you would have expressed with those
 constructs belongs in a fenced code block (examples) or in plain prose. The
 same profile bounds the mechanized ticker in §2.
+The only HTML comment exceptions outside code are standalone `fleet-report`
+begin/end delimiter lines and the `fleet-human` suffix on a canonical task line
+with visible text, as defined in standardize-repo's `references/fleet-report.md`.
 
 `Current violation` is optional, not a replacement for `Problem`. An issue that
 cites `file:line`, date-bound state, or current behaviour is a snapshot and must
@@ -1262,3 +1361,13 @@ It is not the backlog-grooming routine (`/groom` decides what the tracker
 should contain — `triage` classifies, `groom` decides, and a groom run ends
 by recommending a triage run), not the repo-conventions catalog
 (`standardize-repo`), and not the pre-implementation sweep (`/claim`).
+
+### Stage and activity labels
+
+The run record derives `stage:*`, `fixing` and `verifying`; agents do not choose
+these independently. The writer is `dev-flow-support/assets/stage-labels.mjs`,
+called after recorded transitions and handoff, with a `reconcile --record DIR`
+repair command. The labels mirror onto every open same-repository delivery PR.
+Lifecycle park/promote/close clears them, and they never coexist with `parked`
+or `merge-ready`; `fixing` and `verifying` are mutually exclusive. The existing
+`needs-review` workflow is unchanged. Follow the canonical lifecycle table.
