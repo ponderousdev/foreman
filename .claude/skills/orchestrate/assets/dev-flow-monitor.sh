@@ -8,12 +8,15 @@ set -euo pipefail
 usage() {
     cat >&2 <<'EOF'
 Usage:
+  dev-flow-monitor.sh resume --slate-id ID [--repo-root DIR] [--now UTC_TIMESTAMP]
+  dev-flow-monitor.sh check-assets [--repo-root DIR]
   dev-flow-monitor.sh state-path --run-id ID [--repo-root DIR]
   dev-flow-monitor.sh active-path --branch BRANCH [--repo-root DIR]
   dev-flow-monitor.sh check-activation --branch BRANCH --run-id ID [--repo-root DIR]
   dev-flow-monitor.sh retire --run-id ID [--repo-root DIR]
   dev-flow-monitor.sh cancel --state FILE --run-id ID --event ID \
-    --observed FILE --reason TEXT [--repo-root DIR]
+    --observed FILE --reason TEXT [--repo-root DIR] \
+    [--writer feature-owner --active-state FILE --branch BRANCH --generation N]
   dev-flow-monitor.sh prune [--dry-run] [--repo-root DIR]
   dev-flow-monitor.sh orchestrator-dir --slate-id ID --run-id ID --nonce NONCE \
     [--repo-root DIR]
@@ -23,7 +26,11 @@ Usage:
     [--repo-root DIR]
   dev-flow-monitor.sh reserve-agent-run --state FILE --event ID \
     --max-agent-runs N --writer feature-owner --active-state FILE --run-id ID \
-    --branch BRANCH --generation N [--repo-root DIR]
+    --branch BRANCH --generation N [--repo-root DIR] \
+    [--harness SLUG --model ID --effort LEVEL --role ROLE --stage STAGE]
+  dev-flow-monitor.sh reconcile-agent-run --state FILE --event ID \
+    --observed FILE --active-state FILE --run-id ID --branch BRANCH \
+    --generation N [--repo-root DIR]
   dev-flow-monitor.sh reserve --state FILE --event ID --action assembly|push|comment \
     --expected-head SHA --writer feature-owner --active-state FILE --run-id ID \
     --branch BRANCH --generation N [--repo-root DIR] \
@@ -50,10 +57,12 @@ Comment reservations authenticate the actor against the governing registry
 revision (the newest revision on the default branch, resolved per write). Comment observations provide a complete comments[] candidate set;
 the monitor filters and hashes it, then adopts the lowest matching comment ID.
 Agent-run reservations durably enforce the run-wide max_agent_runs ceiling;
-an exact event re-arm adopts the already-spent slot without consuming another.
+an exact event re-arm adopts an unreconciled slot without consuming another
+and refuses once reconciled `no-required-artifact`.
 `reconcile` prints adopt, retry, or block and advances the event cursor only
 for an adopted landed action. An operator may cancel an ended run's reserved
-action after recording an absent observation and a reason. PR merges are never
+action after recording an absent observation and a reason. A live run's owner
+may cancel only a push, supplying its complete active identity. PR merges are never
 reservable.
 EOF
     exit 2
@@ -252,7 +261,19 @@ expected_generation=""
 expected_predecessor=""
 assembly_plan=""
 max_agent_runs=""
+agent_harness=""
+agent_model=""
+agent_effort=""
+agent_role=""
+agent_stage=""
+agent_harness_set=false
+agent_model_set=false
+agent_effort_set=false
+agent_role_set=false
+agent_stage_set=false
 slate_id=""
+now_at=""
+now_set=false
 nonce=""
 comment_lock_fd=""
 dry_run=false
@@ -331,6 +352,11 @@ while [ "$#" -gt 0 ]; do
         slate_id="${2:-}"
         shift 2
         ;;
+    --now)
+        now_at="${2:-}"
+        now_set=true
+        shift 2
+        ;;
     --nonce)
         nonce="${2:-}"
         shift 2
@@ -363,9 +389,113 @@ while [ "$#" -gt 0 ]; do
         max_agent_runs="${2:-}"
         shift 2
         ;;
+    --harness)
+        [ "$#" -ge 2 ] || usage
+        agent_harness="$2"
+        agent_harness_set=true
+        shift 2
+        ;;
+    --model)
+        [ "$#" -ge 2 ] || usage
+        agent_model="$2"
+        agent_model_set=true
+        shift 2
+        ;;
+    --effort)
+        [ "$#" -ge 2 ] || usage
+        agent_effort="$2"
+        agent_effort_set=true
+        shift 2
+        ;;
+    --role)
+        [ "$#" -ge 2 ] || usage
+        agent_role="$2"
+        agent_role_set=true
+        shift 2
+        ;;
+    --stage)
+        [ "$#" -ge 2 ] || usage
+        agent_stage="$2"
+        agent_stage_set=true
+        shift 2
+        ;;
     *) usage ;;
     esac
 done
+
+# One read-only predicate shared by activation, dispatch, provisioning and promotion.
+check_asset_checkout() {
+    local assets_dir
+    assets_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+    node --input-type=module - "$assets_dir" "$repo_root" <<'NODE'
+import { execFileSync } from 'node:child_process'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { dirname, join, relative, isAbsolute } from 'node:path'
+const [assets, target] = process.argv.slice(2)
+const git = (cwd, ...args) => execFileSync('git', ['--no-replace-objects', '-C', cwd, ...args],
+  { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+const optionalGit = (cwd, ...args) => { try { return git(cwd, ...args) } catch { return '' } }
+const ref = text => text.match(/^\s*(?:#\s*)?ref:\s*["']?([^\s"'#()]+)/m)?.[1] || ''
+try {
+  const common = cwd => realpathSync(git(cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir'))
+  const targetRoot = git(target, 'rev-parse', '--show-toplevel')
+  const assetRoot = optionalGit(assets, 'rev-parse', '--show-toplevel')
+  const read = file => existsSync(file) ? readFileSync(file, 'utf8') : ''
+  const rootPin = root => ref(read(join(root, '.SKILLS_PROVENANCE'))) || ref(read(join(root, '.skills-sync.yaml')))
+  const packageProvenance = join(dirname(dirname(assets)), '.SKILLS_PROVENANCE')
+  const sourceRelative = assetRoot ? relative(join(assetRoot, 'ai/skills'), assets) : '..'
+  const sourceOwned = assetRoot && sourceRelative !== '..' && !sourceRelative.startsWith('../') && !isAbsolute(sourceRelative) &&
+    !existsSync(packageProvenance) && !existsSync(join(assetRoot, '.SKILLS_PROVENANCE'))
+  // A source tree's dogfood manifest is not the identity of its executing tools.
+  const assetPin = ref(read(packageProvenance)) || (assetRoot ? ref(read(join(assetRoot, '.SKILLS_PROVENANCE'))) ||
+    (sourceOwned ? '' : ref(read(join(assetRoot, '.skills-sync.yaml')))) : '')
+  const defaultState = root => {
+    const symbolic = optionalGit(root, 'symbolic-ref', 'refs/remotes/origin/HEAD')
+    const defaultRef = symbolic || 'refs/remotes/origin/main'
+    if (!defaultRef.startsWith('refs/remotes/origin/')) throw Error('cannot resolve origin default branch')
+    const tip = git(root, 'rev-parse', `${defaultRef}^{commit}`)
+    return { defaultRef, tip, pin: ref(optionalGit(root, 'show', `${tip}:.skills-sync.yaml`)) }
+  }
+  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'"
+  const refuse = (root, state, head, pin, expectedPin) => {
+    throw Error(`stale asset checkout ${root}: HEAD ${head}, default ${state.tip}; skills pin ${pin || 'unpinned'}, default pin ${expectedPin || 'unpinned'}. ` +
+      `Run: git -C ${quote(root)} fetch origin && git -C ${quote(root)} merge --ff-only origin/${state.defaultRef.slice('refs/remotes/origin/'.length)}`)
+  }
+  const checkCheckout = (root, state, pin, checkPin = true) => {
+    const head = git(root, 'rev-parse', 'HEAD^{commit}')
+    if (existsSync(join(common(root), 'info/grafts'))) throw Error('grafted history cannot prove checkout freshness')
+    if (Number(git(root, 'rev-list', '--count', `${head}..${state.tip}`)) > 0 || (checkPin && state.pin && pin !== state.pin)) {
+      refuse(root, state, head, pin, state.pin)
+    }
+  }
+  const targetDefault = defaultState(targetRoot)
+  const targetPin = rootPin(targetRoot)
+  const sameClone = Boolean(assetRoot && common(assetRoot) === common(targetRoot))
+  if (assetRoot) {
+    const assetDefault = sameClone ? targetDefault : defaultState(assetRoot)
+    const pin = assetPin || (!sourceOwned && sameClone ? targetPin : '')
+    checkCheckout(assetRoot, assetDefault, pin, !sourceOwned || Boolean(assetPin))
+  } else if (!assetPin) {
+    checkCheckout(targetRoot, targetDefault, targetPin)
+  }
+  const expectedPin = targetDefault.pin || (sourceOwned && sameClone ? '' : targetPin)
+  if (!sourceOwned && expectedPin && (assetPin || !sameClone) && assetPin !== expectedPin) {
+    refuse(assetRoot || dirname(dirname(assets)), targetDefault,
+      assetRoot ? git(assetRoot, 'rev-parse', 'HEAD^{commit}') : 'extracted', assetPin, expectedPin)
+  }
+} catch (error) {
+  console.error(`BLOCKER: ${error.message}`)
+  process.exitCode = 2
+}
+NODE
+}
+
+case "$command_name" in
+check-assets | activate | reserve-agent-run | reserve)
+    check_asset_checkout || exit 2
+    [ "$command_name" != check-assets ] || exit 0
+    ;;
+esac
 
 validate_run_id() {
     [[ "$run_id" =~ ^[A-Za-z0-9._-]+$ ]] && [ "$run_id" != "." ] && [ "$run_id" != ".." ] ||
@@ -690,7 +820,7 @@ retire_active_pointer() {
 
 cancel_reserved_action() {
     local binding_branch pointer reservation reservation_state
-    local expected_action expected_head_value status previous_pending tmp
+    local expected_action expected_head_value status previous_pending tmp cancel_mode
     validate_run_id
     [ -n "$state" ] && [ -n "$event" ] && [ -n "$observed" ] && [ -n "$reason" ] || usage
     [[ "$reason" =~ [^[:space:]] ]] || die "cancellation reason must contain non-whitespace text"
@@ -698,19 +828,34 @@ cancel_reserved_action() {
     [ -f "$observed" ] && [ ! -L "$observed" ] || die "observation is not a regular file: $observed"
     [ "$state" = "$(state_path)" ] || die "monitor state path is not canonical for this run"
     binding_branch="$(run_branch_binding)"
+    cancel_mode=cancel
+    # Supplying any live identity field opts into the full authenticated path;
+    # incomplete or stale identities never fall back to terminal cancellation.
+    if [ -n "$writer$active_state$branch$generation" ]; then
+        [ "$writer" = feature-owner ] && [ "$branch" = "$binding_branch" ] &&
+            [[ "$generation" =~ ^[1-9][0-9]*$ ]] || die "live cancellation requires the complete feature-owner identity"
+        cancel_mode=live-cancel
+    fi
     branch="$binding_branch"
     pointer="$(active_path)"
+    if [ "$cancel_mode" = live-cancel ]; then
+        [ "$active_state" = "$pointer" ] || die "active state path is not canonical for this branch"
+    fi
     [ -f "$pointer" ] && [ ! -L "$pointer" ] ||
         die "cancel refused: run $run_id has no active pointer to lock; inspect the run state"
     acquire_lock "$pointer"
     [ -f "$pointer" ] && [ ! -L "$pointer" ] ||
         die "cancel refused: active pointer for run $run_id disappeared before the lock was acquired"
-    if ! pointer_eligibility "$pointer" "${pointer##*/}" "$run_id" cancel; then
+    if ! pointer_eligibility "$pointer" "${pointer##*/}" "$run_id" "$cancel_mode"; then
         if [ "$pointer_eligibility_reason" = "run record is invalid or still open" ]; then
             die "cancel refused: run $run_id is live or its run.json is not a valid terminal record"
         fi
         [ -n "$pointer_eligibility_reason" ] || pointer_eligibility_reason="active pointer does not match run binding"
         die "cancel refused: $pointer_eligibility_reason"
+    fi
+    if [ "$cancel_mode" = live-cancel ]; then
+        [ "$generation" = "$pointer_eligibility_generation" ] || die "run is no longer active for this branch generation"
+        [ -z "$pointer_eligibility_outcome" ] || die "live cancellation requires an open run"
     fi
     [ -f "$state" ] && [ ! -L "$state" ] || die "monitor state is not a regular file: $state"
     jq -e --arg event "$event" '[.actions[] | select(.event == $event)] | length == 1' \
@@ -718,6 +863,9 @@ cancel_reserved_action() {
     reservation="$(jq -c --arg event "$event" '.actions[] | select(.event == $event)' "$state")"
     reservation_state="$(jq -r '.state' <<<"$reservation")"
     expected_action="$(jq -r '.action' <<<"$reservation")"
+    if [ "$cancel_mode" = live-cancel ]; then
+        [ "$expected_action" = push ] || die "live cancellation is permitted only for push reservations"
+    fi
     expected_head_value="$(jq -r '.expected_head' <<<"$reservation")"
     case "$reservation_state" in
     reserved) ;;
@@ -752,7 +900,7 @@ cancel_reserved_action() {
         else . end)
     ' "$state" >"$tmp"
     mv "$tmp" "$state"
-    printf 'cancelled reservation %s for ended run %s: %s\n' "$event" "$run_id" "$reason"
+    printf 'cancelled reservation %s for run %s: %s\n' "$event" "$run_id" "$reason"
 }
 
 skip_prune_entry() {
@@ -771,7 +919,12 @@ prune_pointer() {
         skip_prune_entry "$name" "pointer lock is not a regular file"
         return 0
     fi
-    if ! acquire_lock "$pointer" 1; then
+    # A dry-run is a read-only observation, never a lock acquisition or cleanup.
+    if [ "$dry_run" = true ] && [ -e "${pointer}.lock" ]; then
+        skip_prune_entry "$name" "pointer lock is busy"
+        return 0
+    fi
+    if [ "$dry_run" = false ] && ! acquire_lock "$pointer" 1; then
         skip_prune_entry "$name" "pointer lock is busy"
         return 0
     fi
@@ -811,7 +964,7 @@ prune_active_pointers() {
     fi
     shopt -s nullglob dotglob
     local entries=("$active_dir"/*)
-    for entry in "${entries[@]}"; do
+    for entry in "${entries[@]+"${entries[@]}"}"; do
         name="${entry##*/}"
         if [[ "$name" == *.json ]]; then
             prune_pointer "$entry" "$name"
@@ -834,6 +987,15 @@ orchestrator_dir() {
         die "could not resolve git common directory"
     printf '%s/dev-flow-v2/slates/%s/orchestrator/%s/%s\n' "$common_dir" "$slate_id" "$run_id" "$nonce"
 }
+
+if [ "$command_name" = "resume" ]; then
+    now_args=()
+    if [ "$now_set" = true ]; then
+        [ -n "$now_at" ] || die "--now requires a UTC timestamp like 2026-10-11T12:00:00Z"
+        now_args=(--now "$now_at")
+    fi
+    exec node "$(dirname "${BASH_SOURCE[0]}")/resume-slate.mjs" --slate "$slate_id" --repo-root "$repo_root" ${now_args[@]+"${now_args[@]}"}
+fi
 
 if [ "$command_name" = "orchestrator-dir" ]; then
     orchestrator_dir
@@ -915,14 +1077,35 @@ if [ "$command_name" = "activate" ]; then
     git -C "$repo_root" show "${registry_revision}:agent-registry.json" >/dev/null 2>&1 ||
         die "could not read agent-registry.json at the kickoff-pinned revision"
     [ "$active_state" = "$(active_path)" ] || die "active state path is not canonical for this branch"
+    target_run_record="$(dirname "$(state_path)")/run.json"
+    [ -f "$target_run_record" ] ||
+        die "activation refused: run $run_id lacks a run record with dispatch admission; initialize it first"
+    validate_run_record "$run_id" "$target_run_record" activation ||
+        die "activation refused: $run_record_reason"
+    [ -z "$run_record_outcome" ] ||
+        die "activation refused: target run $run_id has already ended (outcome $run_record_outcome)"
     mkdir -p "$(dirname "$active_state")"
     acquire_lock "$active_state"
-    target_run_record="$(dirname "$(state_path)")/run.json"
-    if [ -e "$target_run_record" ]; then
-        validate_run_record "$run_id" "$target_run_record" activation ||
-            die "activation refused: $run_record_reason"
-        [ -z "$run_record_outcome" ] ||
-            die "activation refused: target run $run_id has already ended (outcome $run_record_outcome)"
+    [ -f "$target_run_record" ] || die "activation refused: run $run_id lacks a run record with dispatch admission; initialize it first"
+    validate_run_record "$run_id" "$target_run_record" activation ||
+        die "activation refused: $run_record_reason"
+    [ -z "$run_record_outcome" ] ||
+        die "activation refused: target run $run_id has already ended (outcome $run_record_outcome)"
+    # Solo initialization owns a separate single-lane slate and no admission.
+    owner_slate_file="$(dirname "$target_run_record")/owner-slate"
+    [ -f "$owner_slate_file" ] || die "activation refused: run $run_id lacks an owner slate for dispatch admission"
+    owner_slate="$(cat "$owner_slate_file")"
+    [ -n "$owner_slate" ] || die "activation refused: run $run_id lacks an owner slate for dispatch admission"
+    if [ "$owner_slate" != "solo-$run_id" ]; then
+        jq -e --arg owner "$owner_slate" '
+            .dispatch_admission |
+            type == "object" and (keys == ["at", "in_flight", "slate", "working"]) and
+            (.slate | type == "string" and length > 0 and . == $owner) and
+            (.working | type == "number" and . >= 1 and floor == .) and
+            (.in_flight | type == "number" and . >= 1 and floor == .) and
+            (.at | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"))
+        ' "$target_run_record" >/dev/null 2>&1 ||
+            die "activation refused: run $run_id lacks a valid dispatch admission matching its owner slate; retire the legacy run (reconcile its events and prune its active pointer if required), then provision a replacement run"
     fi
     if [ -e "$active_state" ]; then
         # Re-arm after a crash that landed the activation: adopt the exact
@@ -979,26 +1162,79 @@ jq -e --arg run "$run_id" --arg branch "$branch" --argjson generation "$generati
     (.registry_revision | type == "string" and test("^[0-9a-f]{40}$"))
 ' "$active_state" >/dev/null || die "run is no longer active for this branch generation"
 mkdir -p "$(dirname "$state")"
+validate_agent_run_budget_state() {
+    local monitor="$1" lib_path
+    lib_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/preflight-capability.mjs"
+    node --input-type=module - "$lib_path" "$monitor" <<'NODE' >/dev/null 2>&1 ||
+import { lstatSync, readFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+const [libPath, statePath] = process.argv.slice(2)
+const stat = lstatSync(statePath)
+if (stat.isSymbolicLink() || !stat.isFile()) process.exit(1)
+const { isValidMonitorBudgetState } = await import(pathToFileURL(libPath).href)
+if (!isValidMonitorBudgetState(JSON.parse(readFileSync(statePath, 'utf8')))) process.exit(1)
+NODE
+        die "invalid agent-run budget state"
+}
+
+validate_agent_run_stage() {
+    local lib_path
+    lib_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/preflight-capability.mjs"
+    node --input-type=module - "$lib_path" "$agent_stage" <<'NODE' ||
+import { pathToFileURL } from 'node:url'
+const [libPath, stage] = process.argv.slice(2)
+const { RUN_STAGES } = await import(pathToFileURL(libPath).href)
+if (!RUN_STAGES.has(stage)) process.exit(1)
+NODE
+        die "agent-run stage $agent_stage is not in the run stage vocabulary"
+}
+
+check_agent_run_retry() {
+    local monitor="$1" lib_path refusal
+    lib_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/preflight-capability.mjs"
+    refusal="$(
+        node --input-type=module - "$lib_path" "$monitor" "$agent_harness" "$agent_model" "$agent_effort" "$agent_role" "$agent_stage" <<'NODE'
+import { readFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+const [libPath, statePath, harness, model, effort, role, stage] = process.argv.slice(2)
+const { preflightRetry } = await import(pathToFileURL(libPath).href)
+const refusal = preflightRetry(JSON.parse(readFileSync(statePath, 'utf8')), { harness, model, effort, role, stage })
+if (refusal) {
+  console.log(refusal)
+  process.exit(1)
+}
+NODE
+    )" || die "${refusal:-identical retry check failed}"
+}
+
 case "$command_name" in
 reserve-agent-run)
     [ "$writer" = "feature-owner" ] || die "only the feature-branch owner may reserve an agent run"
     [[ "$max_agent_runs" =~ ^(0|[1-9][0-9]*)$ ]] ||
         die "max agent runs must be a non-negative integer"
+    has_tuple=false
+    if [ "$agent_harness_set" = true ] || [ "$agent_model_set" = true ] ||
+        [ "$agent_effort_set" = true ] || [ "$agent_role_set" = true ] ||
+        [ "$agent_stage_set" = true ]; then
+        [ "$agent_harness_set" = true ] && [ "$agent_model_set" = true ] &&
+            [ "$agent_effort_set" = true ] && [ "$agent_role_set" = true ] &&
+            [ "$agent_stage_set" = true ] ||
+            die "agent-run tuple requires --harness, --model, --effort, --role, and --stage"
+        [ -n "$agent_harness" ] && [ -n "$agent_model" ] &&
+            [ -n "$agent_role" ] && [ -n "$agent_stage" ] ||
+            die "agent-run tuple harness, model, role, and stage must be non-empty"
+        validate_agent_run_stage
+        has_tuple=true
+    fi
     if [ ! -e "$state" ]; then
         init_tmp="${state}.tmp.init.$$"
         jq -n '{version: 1, cursor: null, actions: []}' >"$init_tmp"
         mv "$init_tmp" "$state"
     fi
-    jq -e '
-        .version == 1 and (.actions | type == "array") and
-        ((.agent_run_budget // null) == null or
-          (.agent_run_budget | type == "object" and
-           (.max_agent_runs | type == "number" and floor == . and . >= 0) and
-           (.reservations | type == "array") and
-           all(.reservations[];
-             (.event | type == "string" and length > 0) and
-             (.ordinal | type == "number" and floor == . and . > 0))))
-    ' "$state" >/dev/null || die "invalid agent-run budget state"
+    validate_agent_run_budget_state "$state"
+    if [ "$has_tuple" = true ]; then
+        check_agent_run_retry "$state"
+    fi
     recorded_max="$(jq -r '.agent_run_budget.max_agent_runs // empty' "$state")"
     if [ -n "$recorded_max" ] && [ "$recorded_max" -ne "$max_agent_runs" ]; then
         die "max agent runs changed (recorded $recorded_max, supplied $max_agent_runs)"
@@ -1007,6 +1243,29 @@ reserve-agent-run)
         [.agent_run_budget.reservations[]? | select(.event == $event) | .ordinal][0] // empty
     ' "$state")"
     if [ -n "$reserved_ordinal" ]; then
+        existing_outcome="$(jq -r --arg event "$event" '
+            [.agent_run_budget.reservations[]? | select(.event == $event) | (.outcome // empty)][0] // empty
+        ' "$state")"
+        if [ -n "$existing_outcome" ]; then
+            die "agent-run $event has already ended ($existing_outcome); re-arming it is refused"
+        fi
+        if [ "$has_tuple" = true ]; then
+            jq -e --arg event "$event" \
+                --arg harness "$agent_harness" --arg model "$agent_model" \
+                --arg effort "$agent_effort" --arg role "$agent_role" \
+                --arg stage "$agent_stage" '
+                [.agent_run_budget.reservations[] | select(.event == $event)][0] |
+                (.tuple != null) and
+                .tuple.harness == $harness and .tuple.model == $model and
+                .tuple.effort == $effort and .tuple.role == $role and
+                .tuple.stage == $stage
+            ' "$state" >/dev/null || die "agent-run re-arm conflicts with recorded tuple"
+        else
+            jq -e --arg event "$event" '
+                [.agent_run_budget.reservations[] | select(.event == $event)][0] |
+                (.tuple // null) == null
+            ' "$state" >/dev/null || die "agent-run re-arm conflicts with recorded tuple"
+        fi
         printf 'adopt agent-run %s %s/%s\n' "$event" "$reserved_ordinal" "$max_agent_runs"
         exit 0
     fi
@@ -1016,15 +1275,59 @@ reserve-agent-run)
     next_ordinal=$((consumed + 1))
     tmp="${state}.tmp.$$"
     jq --arg event "$event" --argjson max "$max_agent_runs" \
-        --argjson ordinal "$next_ordinal" '
+        --argjson ordinal "$next_ordinal" --argjson has_tuple "$has_tuple" \
+        --arg harness "$agent_harness" --arg model "$agent_model" \
+        --arg effort "$agent_effort" --arg role "$agent_role" \
+        --arg stage "$agent_stage" '
             .agent_run_budget = (.agent_run_budget // {
                 max_agent_runs: $max,
                 reservations: []
             }) |
-            .agent_run_budget.reservations += [{event: $event, ordinal: $ordinal}]
+            .agent_run_budget.reservations += [
+                if $has_tuple then {
+                    event: $event,
+                    ordinal: $ordinal,
+                    tuple: {
+                        harness: $harness,
+                        model: $model,
+                        effort: $effort,
+                        role: $role,
+                        stage: $stage
+                    }
+                } else {
+                    event: $event,
+                    ordinal: $ordinal
+                } end
+            ]
         ' "$state" >"$tmp"
     mv "$tmp" "$state"
     printf 'reserved agent-run %s %s/%s\n' "$event" "$next_ordinal" "$max_agent_runs"
+    ;;
+reconcile-agent-run)
+    [ -n "$observed" ] && [ -f "$observed" ] && [ ! -L "$observed" ] || usage
+    [ -f "$state" ] && [ ! -L "$state" ] || die "monitor state is missing or not a regular file: $state"
+    validate_agent_run_budget_state "$state"
+    [ "$(jq --arg event "$event" '[.agent_run_budget.reservations[]? | select(.event == $event)] | length' "$state")" -eq 1 ] ||
+        die "unknown or duplicate agent-run reservation $event"
+    reservation="$(jq -c --arg event "$event" '.agent_run_budget.reservations[] | select(.event == $event)' "$state")"
+    jq -e --arg event "$event" '
+        type == "object" and .event == $event and .status == "no-required-artifact"
+    ' "$observed" >/dev/null 2>&1 || die "agent-run observation must match the reservation event with status no-required-artifact"
+    existing_outcome="$(jq -r '.outcome // empty' <<<"$reservation")"
+    if [ -n "$existing_outcome" ]; then
+        [ "$existing_outcome" = "no-required-artifact" ] ||
+            die "agent-run $event is already reconciled as $existing_outcome; history cannot be rewritten"
+        printf 'reconciled agent-run %s no-required-artifact\n' "$event"
+        exit 0
+    fi
+    tmp="${state}.tmp.$$"
+    jq --arg event "$event" '
+        .agent_run_budget.reservations |= map(
+            if .event == $event then . + {outcome: "no-required-artifact"} else . end
+        )
+    ' "$state" >"$tmp"
+    mv "$tmp" "$state"
+    printf 'reconciled agent-run %s no-required-artifact\n' "$event"
     ;;
 reserve)
     [ -n "$action" ] && [ -n "$expected_head" ] && [ -n "$writer" ] || usage
