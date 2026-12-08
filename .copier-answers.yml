@@ -1,24 +1,39 @@
 # Changes here will be overwritten by Copier
-_commit: 362211f89b114eab65390eb013d2be8634c6e16c
+_commit: 8e0616af17cd18a61edd944b6f7b68c47183781f
 _src_path: https://github.com/evanharmon1/harmon-init
+author_email: evan@evanharmon.com
+author_first_name: Evan
+author_full_name: Evan Harmon
+author_git_provider_username: evanharmon1
+author_last_name: Harmon
+author_url: https://evanharmon.com
 bunch_add: false
+ci_app_integration_id: '4232015'
 ci_runner: ubuntu-latest
 claude_authorized_members: evanharmon1,evanharmon1-bot,admiralfraggle,admiralfraggle-bot
+claude_review_actor_id: '300615117'
+claude_review_actor_login: ponderousdev-ci[bot]
 code_owner: evanharmon1
 codeql_languages:
   - python
+coderabbit_review_trigger: on-request
 decisions_seed_date: '2026-06-19'
 devcontainer: true
 devcontainer_coder_folder_uri: ''
 foreman_additional_trusted_actors: admiralfraggle
 git_init: true
 github_org: ponderousdev
+github_owner_kind: organization
 github_release_init: false
 github_remote_create: false
 include_ansible: false
 include_terraform: false
 license: private
+merge_queue_available: false
 obsidian_project_add: false
+organization: Harmon Lab
+organization_email: evan@evanharmon.com
+organization_url: https://harmonlab.net
 project_description: Deterministic supervisor for dispatching agent work across local, Docker, and Sprite runners.
 project_management: github
 project_name: Foreman
@@ -34,6 +49,7 @@ tailscale_required: false
 trusted_orchestrator_actor_ids: 37220977,269859446,32801541,305990358
 use_alternative_claude_providers: true
 use_antigravity_cli: true
+use_claude_review: true
 use_codeql: true
 use_coderabbit: true
 use_codex_cloud_review: true

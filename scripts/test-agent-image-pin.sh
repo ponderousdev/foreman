@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 pin="$PWD/scripts/agent-image-pin.sh"
 
-work=$(mktemp -d)
+work=$(mktemp -d "${TMPDIR:-/tmp}/agent-image-pin.XXXXXX")
 trap 'chmod -R u+rw "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 f="$work/.foreman.toml"
 before="$work/before.toml"

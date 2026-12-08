@@ -10,7 +10,7 @@
       "arming": false
     }
   },
-  "effort_ladder": ["minimal", "low", "medium", "high", "xhigh", "max"],
+  "effort_ladder": ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
   "families": [
     {
       "slug": "claude",
@@ -21,7 +21,10 @@
           "slug": "fable",
           "display_name": "Fable",
           "tier": "apex",
-          "versions": [{ "slug": "5.1", "display_name": "Fable 5.1", "retired": false }]
+          "versions": [
+            { "slug": "5.2", "display_name": "Fable 5.2", "retired": false },
+            { "slug": "5.1", "display_name": "Fable 5.1", "retired": true }
+          ]
         },
         {
           "slug": "opus",
@@ -52,19 +55,29 @@
           "slug": "astra",
           "display_name": "Astra",
           "tier": "apex",
-          "versions": [{ "slug": "6", "display_name": "Astra 6", "retired": false }]
+          "versions": [
+            { "slug": "6.2", "display_name": "Astra 6.2", "retired": false },
+            { "slug": "6", "display_name": "Astra 6", "retired": true }
+          ]
         },
         {
           "slug": "sol",
           "display_name": "Sol",
           "tier": "frontier",
-          "versions": [{ "slug": "6.1", "display_name": "Sol 6.1", "retired": false }]
+          "versions": [
+            { "slug": "6.2", "display_name": "Sol 6.2", "retired": false },
+            { "slug": "6.1", "display_name": "Sol 6.1", "retired": true },
+            { "slug": "5.6", "display_name": "Sol 5.6", "retired": true }
+          ]
         },
         {
           "slug": "terra",
           "display_name": "Terra",
           "tier": "standard",
-          "versions": [{ "slug": "5.6", "display_name": "Terra 5.6", "retired": false }]
+          "versions": [
+            { "slug": "6.1", "display_name": "Terra 6.1", "retired": false },
+            { "slug": "5.6", "display_name": "Terra 5.6", "retired": true }
+          ]
         },
         {
           "slug": "luna",
@@ -79,16 +92,25 @@
       "display_name": "MAI",
       "models": [
         {
-          "slug": "code-flash",
-          "display_name": "Code Flash",
-          "tier": "economy",
-          "versions": [{ "slug": "1.1", "display_name": "Code-1.1-Flash", "retired": false }]
+          "slug": "code",
+          "display_name": "Code",
+          "tier": "frontier",
+          "versions": [{ "slug": "2", "display_name": "Code-2", "retired": false }]
         },
         {
           "slug": "thinking",
           "display_name": "Thinking",
           "tier": "standard",
           "versions": [{ "slug": "1", "display_name": "Thinking-1", "retired": false }]
+        },
+        {
+          "slug": "code-flash",
+          "display_name": "Code Flash",
+          "tier": "economy",
+          "versions": [
+            { "slug": "2", "display_name": "Code-2-Flash", "retired": false },
+            { "slug": "1.1", "display_name": "Code-1.1-Flash", "retired": true }
+          ]
         }
       ]
     },
@@ -101,7 +123,10 @@
           "slug": "max",
           "display_name": "Max",
           "tier": "frontier",
-          "versions": [{ "slug": "3.8", "display_name": "3.8 Max", "retired": false }]
+          "versions": [
+            { "slug": "4", "display_name": "4 Max", "retired": false },
+            { "slug": "3.8", "display_name": "3.8 Max", "retired": true }
+          ]
         },
         {
           "slug": "coder-plus",
@@ -191,6 +216,12 @@
       "legacy_claim_labels": ["agent:kimi-k2"],
       "models": [
         {
+          "slug": "k-pro",
+          "display_name": "K Pro",
+          "tier": "frontier",
+          "versions": [{ "slug": "3.1", "display_name": "K3.1 Pro", "retired": false }]
+        },
+        {
           "slug": "k",
           "display_name": "K",
           "tier": "standard",
@@ -207,6 +238,12 @@
           "display_name": "M",
           "tier": "standard",
           "versions": [{ "slug": "3", "display_name": "M3", "retired": false }]
+        },
+        {
+          "slug": "flash",
+          "display_name": "Flash",
+          "tier": "economy",
+          "versions": [{ "slug": "3.1", "display_name": "M3.1 Flash", "retired": false }]
         }
       ]
     },
@@ -216,27 +253,46 @@
       "legacy_claim_labels": ["agent:gemini-cli"],
       "models": [
         {
-          "slug": "pro",
-          "display_name": "Pro",
-          "tier": "frontier",
-          "versions": [{ "slug": "3.1", "display_name": "3.1 Pro", "retired": false }]
+          "slug": "carbon",
+          "display_name": "Carbon",
+          "tier": "apex",
+          "versions": [{ "slug": "4", "display_name": "4 Carbon", "retired": false }]
         },
         {
-          "slug": "flash",
-          "display_name": "Flash",
+          "slug": "neon",
+          "display_name": "Neon",
           "tier": "frontier",
           "default": true,
-          "versions": [
-            { "slug": "3.8", "display_name": "3.8 Flash", "retired": false },
-            { "slug": "3.7", "display_name": "3.7 Flash", "retired": true, "tier": "standard" },
-            { "slug": "3.6", "display_name": "3.6 Flash", "retired": true, "tier": "standard" }
-          ]
+          "versions": [{ "slug": "4", "display_name": "4 Neon", "retired": false }]
         },
         {
           "slug": "argon",
           "display_name": "Argon",
           "tier": "frontier",
           "versions": [{ "slug": "4", "display_name": "4 Argon", "retired": false }]
+        },
+        {
+          "slug": "pro",
+          "display_name": "Pro",
+          "tier": "frontier",
+          "versions": [{ "slug": "3.1", "display_name": "3.1 Pro", "retired": false }]
+        },
+        {
+          "slug": "hydrogen",
+          "display_name": "Hydrogen",
+          "tier": "standard",
+          "versions": [{ "slug": "4", "display_name": "4 Hydrogen", "retired": false }]
+        },
+        {
+          "slug": "flash",
+          "display_name": "Flash",
+          "tier": "economy",
+          "default": true,
+          "versions": [
+            { "slug": "3.8", "display_name": "3.8 Flash", "retired": false },
+            { "slug": "3.7", "display_name": "3.7 Flash", "retired": true, "tier": "standard" },
+            { "slug": "3.6", "display_name": "3.6 Flash", "retired": true, "tier": "standard" }
+          ]
         },
         {
           "slug": "flash-lite",
@@ -250,6 +306,13 @@
       "slug": "mistral",
       "display_name": "Mistral",
       "models": [
+        {
+          "slug": "large",
+          "display_name": "Large",
+          "tier": "frontier",
+          "default": true,
+          "versions": [{ "slug": "4", "display_name": "Large 4", "retired": false }]
+        },
         {
           "slug": "medium",
           "display_name": "Medium",
@@ -397,7 +460,7 @@
       "provider_rewired": false,
       "roles": ["implementer", "challenger", "reviewer"],
       "can_restrict_writes": true,
-      "efforts": ["minimal", "low", "medium", "high", "xhigh", "max"]
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
     },
     {
       "slug": "copilot-cli",
@@ -439,7 +502,7 @@
       "provider_rewired": false,
       "roles": ["implementer"],
       "can_restrict_writes": false,
-      "efforts": []
+      "efforts": ["low", "medium", "high", "xhigh"]
     },
     {
       "slug": "opencode",
@@ -648,10 +711,131 @@
       "invocation": null,
       "collection": {
         "type": "shepherd-checker",
-        "protocol": "reserve-trigger-attach-check"
+        "protocol": "reserve-trigger-attach-check",
+        "trigger": {
+          "mechanism": "review-comment",
+          "body": "@codex review",
+          "reviewer_login": null
+        },
+        "terminal_signals": {
+          "surfaces": ["reaction", "comment", "review", "inline"],
+          "head_binding": "reviewed-commit-line",
+          "verdict_mode": "clean-sentence",
+          "clean_verdict": "codex review: didn't find any major issues.",
+          "actionable_pattern": null,
+          "severity_marker": "\\bp[0-9]+\\b",
+          "metadata_line": "^\\*\\*reviewed commit:\\*\\*[[:space:]]*`[0-9a-f]{7,40}`[[:space:]]*$",
+          "about_summary": "about codex",
+          "heading": "^#{1,6}[^a-z0-9]*codex review$",
+          "carrier_sentence": "here are some automated review suggestions for this pull request.",
+          "success_reaction": "+1",
+          "pending_reaction": "eyes"
+        }
       },
       "trusted_actor_id": "199175422",
       "trusted_actor_login": "chatgpt-codex-connector[bot]"
+    },
+    {
+      "slug": "claude",
+      "display_name": "Claude Review",
+      "surface": "pr-cloud",
+      "role": null,
+      "stages": ["integration"],
+      "result_schema": null,
+      "invocation": null,
+      "collection": {
+        "type": "shepherd-checker",
+        "protocol": "reserve-trigger-attach-check",
+        "trigger": {
+          "mechanism": "review-comment",
+          "body": "@claude review",
+          "reviewer_login": null
+        },
+        "terminal_signals": {
+          "surfaces": ["comment", "review", "inline"],
+          "head_binding": "reviewed-commit-line",
+          "verdict_mode": "clean-sentence",
+          "clean_verdict": "claude review: didn't find any major issues.",
+          "actionable_pattern": null,
+          "severity_marker": "\\bp[0-9]+\\b",
+          "metadata_line": "^\\*\\*reviewed commit:\\*\\*[[:space:]]*`[0-9a-f]{7,40}`[[:space:]]*$",
+          "about_summary": null,
+          "heading": "^#{1,6}[^a-z0-9]*claude review$",
+          "carrier_sentence": null,
+          "success_reaction": null,
+          "pending_reaction": null
+        }
+      },
+      "trusted_actor_id": "300615117",
+      "trusted_actor_login": "ponderousdev-ci[bot]"
+    },
+    {
+      "slug": "coderabbit-cloud",
+      "display_name": "CodeRabbit Cloud Review",
+      "surface": "pr-cloud",
+      "role": null,
+      "stages": ["integration"],
+      "result_schema": null,
+      "invocation": null,
+      "collection": {
+        "type": "shepherd-checker",
+        "protocol": "reserve-trigger-attach-check",
+        "trigger": {
+          "mechanism": "review-comment",
+          "body": "@coderabbitai full review",
+          "reviewer_login": null
+        },
+        "terminal_signals": {
+          "surfaces": ["reaction", "review", "inline"],
+          "head_binding": "review-commit-id",
+          "verdict_mode": "actionable-count",
+          "clean_verdict": null,
+          "actionable_pattern": "actionable comments posted:[[:space:]]*([0-9]+)",
+          "severity_marker": null,
+          "metadata_line": null,
+          "about_summary": null,
+          "heading": null,
+          "carrier_sentence": null,
+          "success_reaction": null,
+          "pending_reaction": "eyes"
+        }
+      },
+      "trusted_actor_id": "136622811",
+      "trusted_actor_login": "coderabbitai[bot]"
+    },
+    {
+      "slug": "gemini",
+      "display_name": "Gemini Code Assist Review",
+      "surface": "pr-cloud",
+      "role": null,
+      "stages": ["integration"],
+      "result_schema": null,
+      "invocation": null,
+      "collection": {
+        "type": "shepherd-checker",
+        "protocol": "reserve-trigger-attach-check",
+        "trigger": {
+          "mechanism": "review-comment",
+          "body": "/gemini review",
+          "reviewer_login": null
+        },
+        "terminal_signals": {
+          "surfaces": ["review", "inline"],
+          "head_binding": "review-commit-id",
+          "verdict_mode": "inline-comment-count",
+          "clean_verdict": null,
+          "actionable_pattern": null,
+          "severity_marker": null,
+          "metadata_line": null,
+          "about_summary": null,
+          "heading": null,
+          "carrier_sentence": null,
+          "success_reaction": null,
+          "pending_reaction": null
+        }
+      },
+      "trusted_actor_id": "176961590",
+      "trusted_actor_login": "gemini-code-assist[bot]"
     }
   ]
 }

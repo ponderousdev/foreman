@@ -1,4 +1,4 @@
-FROM ghcr.io/evanharmon1/harmon-devcontainer:sha-8cc5de19cc13eb3846cdb0870ac0d911ec5f7ec1@sha256:41eadcfc920ddffc499988fee9a0e3fc62c2dd80a70c07afcd5c8cf2fd21ab80
+FROM ghcr.io/evanharmon1/harmon-devcontainer:sha-2f533589eb6b846dd286cdaffa5a628809f2c214@sha256:240e46cc697442aee6e9eca6b3b644de7333dae11e9973e00addd3b257e00082
 
 USER root
 
@@ -6,6 +6,14 @@ USER root
 # in the canonical harmon-init image, not in generated repository Dockerfiles.
 
 COPY .devcontainer/config/ /usr/local/share/devcontainer-config/
+COPY .devcontainer/Dockerfile /tmp/harmon-image-inputs/Dockerfile
+COPY .devcontainer/devcontainer.json /tmp/harmon-image-inputs/devcontainer.json
+COPY .devcontainer/agent/devcontainer.json /tmp/harmon-image-inputs/agent/devcontainer.json
+COPY .devcontainer/dev/devcontainer.json /tmp/harmon-image-inputs/dev/devcontainer.json
+RUN mkdir -p /etc/harmon-devcontainer \
+    && (cd /tmp/harmon-image-inputs && sha256sum Dockerfile devcontainer.json agent/devcontainer.json dev/devcontainer.json) \
+        > /etc/harmon-devcontainer/image-inputs.sha256 \
+    && rm -rf /tmp/harmon-image-inputs
 RUN /usr/local/sbin/install-harmon-repo-config
 
 # Prepend ~/.local/bin onto PATH for every process the container ever runs —

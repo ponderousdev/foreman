@@ -14,7 +14,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 digest_sh="$PWD/scripts/agent-image-digest.sh"
 
-work=$(mktemp -d)
+work=$(mktemp -d "${TMPDIR:-/tmp}/agent-image-digest.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin"
 calls="$work/calls.log"
