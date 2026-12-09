@@ -474,7 +474,9 @@ When `reserve` refuses an unresolved reservation for a different head, the next
 dispatch follows this same wait-then-release path with
 `"$helper" release --state "$state" --note "PR changed before trigger"`, then
 runs `reserve` once more for its dispatched head. A refused release stays a
-blocker; never retry reserve after that refusal or post a trigger.
+blocker; never retry reserve or post a trigger after that refusal, except that
+the owning session may settle a recorded POST intent after the head moves as
+described below.
 
 `reserve` itself waits a bounded time (`CODEX_RESERVE_HEAD_WAIT_SEC`, default
 30s, at most 120s, never sleeping past it) for GitHub to report a just-pushed
@@ -496,6 +498,20 @@ a blocker on exit 3. Exit 2 refuses before posting; report other failures
 without blindly re-running. A failed trigger POST with no returned id leaves its
 intent marker set and cannot be refunded: a lost response may hide a successful
 POST. Reconcile it rather than releasing it. For a reservation whose marker is
+true and whose PR head has moved, the orchestrator or owning session runs
+`"$helper" settle-reservation --state "$state" --note "uncertain POST after head change"`.
+Like release, settlement applies only to an untriggered Codex reservation.
+This records the reservation as spent without refunding its charge or posting
+a trigger, and refuses while the reserved head remains current. Preserve the
+state: its spent history prevents another reservation for that old head for the
+life of the state file, including across runs. If a force-push returns to that
+head, report a blocker to the maintainer, who owns any removal of state; removal
+also drops the refusal and could repeat an uncertain old POST. A
+failed or unreadable live head check is a blocker. Settlement is not evidence
+that a review completed. For a run-bound reservation, the run record's
+remediation gate (`run-record.mjs`) may still refuse the retained reservation
+until its authority also accepts a spent reservation, a follow-up named in the PR description.
+For a reservation whose marker is
 false, wait 10 minutes before releasing: the reservation must
 be at least 10 minutes old by the local clock, and the scan must find no
 matching trigger from any author at or after `reserved_at` minus 10 minutes.
@@ -1484,7 +1500,8 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   `--common-state` selects this shared state; existing callers without it keep
   their checkout-local state. Do not mix the two state locations for a cycle.
   `--wait-seconds` bounds each CI/check wait (default 3600), and
-  `--timeout-min` fixes the review window (10–15, default 15). Only checker
+  `--timeout-min` fixes the review window (10–15, default 15); on `--attempt 2`,
+  omitting it inherits the persisted attempt-1 value. Only checker
   pending/transient reads are polled; every failed operation stops with its
   nonzero status, without reading a producer status through a pipeline.
   Exit 12 retains the first request and returns to the owner for receipt and
@@ -2597,6 +2614,9 @@ the integrator to replay the same cycle. Admit the clean pass with
 The helper checks recorded state and receipts before any GitHub write
 (harmon-devkit#1947). If the head already moved and the original clean receipt
 is missing, stop for owner recovery.
+When state attests the captured head or `--record` is given, previous-run state
+is accepted only if that run is terminal, passes strict validation, binds the
+same PR, and has its terminal review receipted; these checks do not apply otherwise.
 
 **Standard path — GitHub update-branch, on the server.** When the base merges
 cleanly, GitHub makes the merge commit and the agent pushes nothing. A
