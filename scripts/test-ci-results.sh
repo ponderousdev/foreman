@@ -110,6 +110,7 @@ inline="$(awk '
 fork_aggregate() {
     CHANGES_RESULT="$1" CHECK_RESULT=skipped REPO_GUARDS_RESULT=skipped \
         DEVCONTAINER_PERMISSIONS_RESULT=skipped TEMPLATE_TEST_RESULT=skipped \
+        TEST_RESULT="${3:-skipped}" \
         SESSION_CLEANUP_STRESS_RESULT="${2:-skipped}" \
         CODEGEN_GUARD_RESULT=skipped SECURITY_RESULT=skipped BUILD_TEST_RESULT=skipped \
         E2E_RESULT=skipped LIGHTHOUSE_RESULT=skipped RENDER_PARITY_RESULT=skipped \
@@ -122,6 +123,31 @@ fi
 if grep -Eq '^  session-cleanup-stress:' "$repo/.github/workflows/build.yml" &&
     fork_aggregate skipped success; then
     fail 'inline aggregate accepted a non-skipped cleanup stress job at the fork boundary'
+fi
+
+# Foreman adds a hermetic Python job to the template aggregate. Exercise the
+# actual trusted command, including failure/skip rejection, and its fork path.
+if grep -Eq '^  test:' "$repo/.github/workflows/build.yml"; then
+    python_trusted_inline="$(awk '
+        /name: Verify required jobs succeeded/ { step = 1 }
+        step && /^        run: / { sub(/^        run: /, ""); print; exit }
+    ' "$repo/.github/workflows/build.yml")"
+    [ -n "$python_trusted_inline" ] || fail 'trusted aggregate was not found'
+    trusted_python_aggregate() {
+        CHANGES_RESULT=success CHECK_RESULT=success REPO_GUARDS_RESULT=success \
+            DEVCONTAINER_PERMISSIONS_RESULT=success SECURITY_RESULT=success \
+            TEST_RESULT="$1" EXPECTED_RESULT=success \
+            bash -c "cd \"$repo\" && $python_trusted_inline" >/dev/null 2>&1
+    }
+    trusted_python_aggregate success || fail 'aggregate rejected successful Python tests'
+    for result in failure cancelled skipped ''; do
+        if trusted_python_aggregate "$result"; then
+            fail "aggregate accepted Python test result: $result"
+        fi
+    done
+    if fork_aggregate skipped skipped success; then
+        fail 'fork aggregate accepted non-skipped Python tests'
+    fi
 fi
 
 # The closing-keyword guard lives in its own workflow (harmon-init#1328) so it

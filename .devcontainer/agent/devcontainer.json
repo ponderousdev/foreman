@@ -50,6 +50,7 @@
   ],
   "features": {
     "ghcr.io/devcontainers/features/python:1": {
+      "installTools": false,
       "version": "3.15"
     },
     // No docker-in-docker, no 1Password, no Tailscale (see the header).

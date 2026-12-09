@@ -159,9 +159,9 @@ if [ -n "$registry" ]; then
         jq -e --arg family "$family" --arg model "$claim_model" \
             '.families[] | select(.slug == $family) | .models[]? | select(.slug == $model)' \
             "$registry" >/dev/null || {
-            echo "claim identity: trusted model '$claim_model' is not registered for family '$family'" >&2
-            exit 20
-        }
+                echo "claim identity: trusted model '$claim_model' is not registered for family '$family'" >&2
+                exit 20
+            }
     fi
     if [ "$(jq -r --arg family "$family" '.families[] | select(.slug == $family) | has("legacy_claim_labels")' "$registry")" = true ]; then
         legacy_labels="$(jq -r --arg family "$family" '.families[] | select(.slug == $family) | .legacy_claim_labels[]' "$registry")"
@@ -185,6 +185,9 @@ same=""
 family_marker=""
 observed_model=""
 conflicts=""
+if grep -Fqx 'slated' "$issue_labels"; then
+    printf 'reportable_label=slated\n'
+fi
 while IFS= read -r label; do
     case "$label" in
     claim:*)

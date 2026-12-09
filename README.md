@@ -203,6 +203,10 @@ See [docs/architecture/security.md](docs/architecture/security.md) and
 
 ### Developing this repo
 
+Python 3 (`python3` on PATH) is required by `.claude/hooks/git-merge-guard.py`.
+If Python is unavailable or the guard crashes, its registered invocation asks
+with `git-merge-guard failed to run`.
+
 Requirements: [Homebrew](https://brew.sh) + [go-task](https://taskfile.dev), or
 open in the devcontainer (VS Code "Reopen in Container", human profile
 `.devcontainer/dev/`; or a [Coder](https://coder.com) workspace).

@@ -85,6 +85,26 @@ assert.deepEqual(Object.keys(evil), ["__proto__"], "__proto__ must parse as an o
 console.log("TOML parser smoke checks OK");
 '
 
+echo "== repeat fingerprint evidence =="
+node --input-type=module <<'NODE'
+import assert from "node:assert/strict";
+import { applyVerification } from "./ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";
+const target = { id: "challenge-r1-test-1", round: 1, path: "src/a.js", line: 12, provenance: "original", fingerprint: "new" };
+const repeat = { id: "challenge-r3-test-1", round: 3, path: "src/a.js", line: 12, provenance: "original", fingerprint: `repeat-of:${target.id}` };
+function check(disposition, ledger) {
+  const a = { ...target, disposition }, b = { ...repeat };
+  applyVerification([{ findings: [a] }, { findings: [] }, { findings: [b] }], ledger);
+  return b.fingerprintStatus;
+}
+for (const disposition of ["defer", "decline", "file"]) {
+  assert.equal(check(disposition, []), "verified");
+  assert.equal(check(disposition, [{ round: 2, path: "src/a.js", added_lines: [12], deleted_lines: [12] }]), "unverified");
+  assert.equal(check(disposition, null), "unverified");
+}
+assert.equal(check("fix", [{ round: 1, path: "src/a.js", added_lines: [12], deleted_lines: [] }]), "verified");
+assert.equal(check("fix", []), "unverified");
+NODE
+
 echo "== ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs: an unavailable ledger fails safe, distinct from a real-but-empty one =="
 node --input-type=module -e '
 import { loadLedger, verifyProvenance } from "./ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";
@@ -385,10 +405,10 @@ if ! task devflow:policy -- resolve --policy ai/schemas/fixtures/exit/single-rou
 fi
 grep -v -e '^::group::' -e '^::endgroup::' "${scratch}/dfp-task-resolve-$$.out" |
     node -e 'JSON.parse(require("node:fs").readFileSync(0, "utf8"))' || {
-    cat "${scratch}/dfp-task-resolve-$$.out" >&2
-    rm -f "${scratch}/dfp-task-resolve-$$.out" "${scratch}/dfp-task-resolve-$$.err"
-    fail "task devflow:policy -- resolve --json (its Taskfile ::group::/::endgroup:: wrapper stripped) did not produce valid JSON"
-}
+        cat "${scratch}/dfp-task-resolve-$$.out" >&2
+        rm -f "${scratch}/dfp-task-resolve-$$.out" "${scratch}/dfp-task-resolve-$$.err"
+        fail "task devflow:policy -- resolve --json (its Taskfile ::group::/::endgroup:: wrapper stripped) did not produce valid JSON"
+    }
 rm -f "${scratch}/dfp-task-resolve-$$.out" "${scratch}/dfp-task-resolve-$$.err"
 echo "OK: task devflow:policy -- resolve produces valid JSON through the Taskfile wrapper"
 echo "   (Taskfile.yml's global output: group wraps every task's stdout in"
@@ -396,8 +416,8 @@ echo "   ::group::<task>/::endgroup:: markers — a caller parsing --json throug
 echo "   'task ... --' must strip those two lines first, or call the bare script)"
 
 echo "== task devflow:exit works through the Taskfile wrapper, not just the bare script =="
-# ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs's exit code IS its verdict (0 continue, 20 converged, 21
-# diverging, 22 capped) — this fixture converges, so a non-zero exit here is
+# ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs uses nonzero
+# codes for terminal verdicts — this fixture converges, so a non-zero exit here is
 # expected. Task itself does not propagate that exact code (observed 201
 # regardless of the underlying script's real 20) — a caller wanting the
 # precise verdict code, not just its JSON, should call the bare script/
@@ -425,6 +445,44 @@ outcome="$(grep -v -e '^::group::' -e '^::endgroup::' "${scratch}/dfe-task-$$.ou
 }
 rm -f "${scratch}/dfe-task-$$.out" "${scratch}/dfe-task-$$.err"
 echo "OK: task devflow:exit produces the correct verdict JSON through the Taskfile wrapper"
+
+echo "== the shell wrapper and trusted closure preserve capped statuses =="
+exit_assets="${repo}/ai/skills/universal/dev-flow-support/assets"
+exit_fixtures="ai/schemas/fixtures/exit"
+# Reuse the empty disabled-stage run, with integration disabled in its policy.
+integration_disabled_policy="${scratch}/integration-disabled.toml"
+sed 's/^integration = 2$/integration = 0/' "${exit_fixtures}/disabled-stage-cap-zero/policy.toml" \
+    >"${integration_disabled_policy}"
+for case_spec in \
+    'capped-clean:review:clean:25:advance' \
+    'capped-findings-remain:review:findings_remain:22:escalate' \
+    'disabled-stage-cap-zero:integration:disabled:25:advance' \
+    'integration-cap-reached-with-p1-capped:integration:cap_reached_with_gating_findings:22:escalate'; do
+    IFS=: read -r fixture_name stage expected_reason expected_status expected_action <<<"${case_spec}"
+    fixture="${exit_fixtures}/${fixture_name}"
+    policy="${fixture}/policy.toml"
+    stage_args=()
+    if [ "${stage}" = review ]; then
+        stage_args=(--current-head 0202020202020202020202020202020202020202 --heads "${fixture}/heads.json")
+    elif [ "${expected_reason}" = disabled ]; then
+        policy="${integration_disabled_policy}"
+    fi
+    for mode in direct closure; do
+        exit_args=()
+        if [ "${mode}" = closure ]; then
+            exit_args=(--closure "${exit_assets}")
+        fi
+        capped_status=0
+        capped_out="$("${exit_assets}/dev-flow-exit.sh" "${exit_args[@]}" \
+            --run "${fixture}/run" --stage "${stage}" --policy "${policy}" \
+            "${stage_args[@]}" --json)" || capped_status=$?
+        [ "${capped_status}" -eq "${expected_status}" ] ||
+            fail "${mode} ${fixture_name} returned ${capped_status}: ${capped_out}"
+        jq -e --arg reason "${expected_reason}" --arg action "${expected_action}" \
+            '.outcome == "capped" and .reason == $reason and .action == $action' \
+            <<<"${capped_out}" >/dev/null || fail "${mode} ${fixture_name} returned the wrong verdict"
+    done
+done
 
 echo "== harmon-devkit#1001: --verification-only --json carries the additive rounds[] trajectory =="
 # The local-record harvester (ai/skills/universal/retro/assets/dev-flow-stats.mjs) consumes this field
@@ -671,7 +729,7 @@ echo "OK: --verification-only --json carries the additive resolved_rounds policy
 
 # `|| true` on every ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs invocation below: its exit code IS
 # its verdict (0 continue, 2 indeterminate, 20 converged, 21 diverging,
-# 22 capped), so under this file's `set -e` a converged control run would
+# 22 capped escalation, 25 capped advance), so under this file's `set -e` a converged control run would
 # abort the suite. Each assertion reads the JSON body instead, exactly as
 # the corpus runner and the Taskfile-wrapper cases above do.
 #
@@ -902,9 +960,9 @@ node ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs --run "${disa
     --policy "${disagree_dir}/policy.toml" --current-head 0101010101010101010101010101010101010101 \
     --heads "${disagree_dir}/heads.json" --add-finder review:copilot-cli --json \
     >"${scratch}/dfe-disagree-$$.out" 2>"${scratch}/dfe-disagree-$$.err" && {
-    rm -rf "${disagree_dir}"
-    fail "#810: persisted finder_selection + conflicting --add-finder should exit non-zero"
-}
+        rm -rf "${disagree_dir}"
+        fail "#810: persisted finder_selection + conflicting --add-finder should exit non-zero"
+    }
 grep -q "disagrees with the flags" "${scratch}/dfe-disagree-$$.err" || {
     cat "${scratch}/dfe-disagree-$$.err" >&2
     rm -rf "${disagree_dir}"
@@ -922,9 +980,9 @@ moved_fixture="ai/schemas/fixtures/exit/fix-moved-head-p2-then-clean-converges"
 node ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs --run "${moved_fixture}/run" --stage challenge \
     --policy "${moved_fixture}/policy.toml" --current-head 0202020202020202020202020202020202020202 \
     --verification-only --json >"${scratch}/dfe-moved.out" 2>"${scratch}/dfe-moved.err" || {
-    cat "${scratch}/dfe-moved.out" "${scratch}/dfe-moved.err" >&2
-    fail "#1240: --verification-only on the fix-moved-head fixture exited non-zero"
-}
+        cat "${scratch}/dfe-moved.out" "${scratch}/dfe-moved.err" >&2
+        fail "#1240: --verification-only on the fix-moved-head fixture exited non-zero"
+    }
 node -e '
   const body = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
   const assert = require("node:assert/strict");
@@ -1058,6 +1116,168 @@ assert.deepEqual(escalated.cycles.map((c) => ({ cycle: c.cycle, rounds: c.rounds
 ]);
 console.log("CI-failed exempt cycle check OK");
 '
+
+echo "== #1861: authenticated pre-cycle remediation preserves a P1 without poisoning clean cycle 1 =="
+node --input-type=module <<'JS'
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { computeIntegrationExit, ExitIndeterminate } from "./ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";
+const oldHead = "a".repeat(40);
+const fixedHead = "b".repeat(40);
+const digest = (text) => `sha256:${createHash("sha256").update(text).digest("hex")}`;
+const canonical = (value) => value === null || typeof value !== "object" ? JSON.stringify(value) : Array.isArray(value)
+  ? `[${value.map(canonical).join(",")}]`
+  : `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}`;
+const preCycle = () => {
+  const entry = {
+    seq: 0, finding_id: "pre-cycle-coderabbit-4483086823", original_priority: "P1", adjudicated_priority: "P1",
+    source: { comment_id: 4483086823, author_actor_id: 99, created_at: "2026-01-01T00:01:00Z", updated_at: "2026-01-01T00:01:00Z", head: oldHead, body_digest: digest("P1 finding") },
+    verification: { head: fixedHead, reply_id: 4483740368, author_actor_id: 7, created_at: "2026-01-01T00:02:00Z", updated_at: "2026-01-01T00:02:00Z", body_digest: digest("fixed at b") },
+    prev_digest: "genesis",
+  };
+  entry.digest = createHash("sha256").update(canonical({
+    adjudicated_priority: entry.adjudicated_priority, finding_id: entry.finding_id, original_priority: entry.original_priority,
+    source: entry.source, verification: entry.verification, prev_digest: entry.prev_digest,
+  })).digest("hex");
+  return entry;
+};
+const rechain = (entry) => {
+  entry.digest = createHash("sha256").update(canonical({
+    adjudicated_priority: entry.adjudicated_priority, finding_id: entry.finding_id, original_priority: entry.original_priority,
+    source: entry.source, verification: entry.verification, prev_digest: entry.prev_digest,
+  })).digest("hex");
+};
+const cleanCycle = { round: 1, pass: { envelope: { head: fixedHead, payload: {
+  settled_at: "2026-01-01T00:04:00Z", findings: [], codex_cycle: { head: fixedHead, cycle: 1, exit_code: 0 },
+} } }, adjudication: { doc: { adjudications: [] } } };
+const defaultEntryAt = Date.parse("2026-01-01T00:00:30Z");
+const reserved = (evidence) => ({ index: 7, head: fixedHead, at: Date.parse("2026-01-01T00:03:00Z"), evidence, firstReservation: Date.parse("2026-01-01T00:02:45Z"), integrationEnteredAt: defaultEntryAt });
+const evidence = { preCycles: [{ index: 7, head: fixedHead, at: Date.parse("2026-01-01T00:03:00Z"), evidence: preCycle(), firstReservation: Date.parse("2026-01-01T00:02:45Z"), integrationEnteredAt: defaultEntryAt }] };
+// Before cycle 1 is complete, validated recovery evidence remains non-ready
+// but must reach the ordinary dispatch outcome rather than becoming
+// indeterminate. A later first cycle still binds the remediation head.
+const pendingCycle = await computeIntegrationExit([], 4, evidence);
+assert.equal(pendingCycle.outcome, "continue");
+assert.equal(pendingCycle.reason, "no_completed_cycle");
+assert.equal(pendingCycle.action, "dispatch");
+const exit = await computeIntegrationExit([cleanCycle], 4, evidence);
+assert.equal(exit.outcome, "continue");
+assert.equal(exit.reason, "last_cycle_clean");
+assert.equal(exit.action, "settle", "the exit action used by readiness is a clean-cycle settlement, not a P1 fix");
+await assert.rejects(
+  () => computeIntegrationExit([cleanCycle], 4, { preCycles: [{ index: 7, head: fixedHead, at: Date.parse("2026-01-01T00:03:00Z"), evidence: preCycle(), integrationEnteredAt: defaultEntryAt }] }),
+  (error) => error instanceof ExitIndeterminate && error.code === "pre-cycle-reservation-missing",
+);
+// A disabled integration stage admits the same authenticated recovery without
+// inventing a Codex reservation or completed cycle. The retained evidence
+// remains bound to the exact remediation head.
+const capZero = await computeIntegrationExit([], 0, evidence);
+assert.equal(capZero.outcome, "capped");
+assert.equal(capZero.reason, "disabled");
+assert.equal(capZero.action, "advance");
+// A positive cap does not make an explicitly disabled Codex finder required.
+// It has no cycle to reserve or bind, yet the recovery remains non-ready.
+const optionalCodex = await computeIntegrationExit([], 4, { ...evidence, requiresCodex: false });
+assert.equal(optionalCodex.outcome, "continue");
+assert.equal(optionalCodex.reason, "no_completed_cycle");
+assert.equal(optionalCodex.action, "dispatch");
+const capZeroTampered = preCycle();
+capZeroTampered.digest = "0".repeat(64);
+await assert.rejects(
+  () => computeIntegrationExit([], 0, { preCycles: [{ index: 7, head: fixedHead, at: Date.parse("2026-01-01T00:03:00Z"), evidence: capZeroTampered, integrationEnteredAt: defaultEntryAt }] }),
+  (error) => error instanceof ExitIndeterminate && error.code === "pre-cycle-tampered",
+);
+// A source edited before its trusted reply remains admissible; the current
+// revision, rather than source creation, is what chronology authenticates.
+const editedBeforeVerification = preCycle();
+editedBeforeVerification.source.updated_at = "2026-01-01T00:01:30Z";
+rechain(editedBeforeVerification);
+assert.equal((await computeIntegrationExit([cleanCycle], 4, {
+  preCycles: [reserved(editedBeforeVerification)],
+})).reason, "last_cycle_clean");
+const editedAfterVerification = preCycle();
+editedAfterVerification.source.updated_at = "2026-01-01T00:03:00Z";
+rechain(editedAfterVerification);
+await assert.rejects(
+  () => computeIntegrationExit([cleanCycle], 4, { preCycles: [reserved(editedAfterVerification)] }),
+  (error) => error instanceof ExitIndeterminate && error.code === "pre-cycle-chronology",
+);
+// One remediation push can carry two independently authenticated findings.
+// They are both bound to cycle 1; recording the second must not invent a
+// second review or make the genuine first clean cycle look dirty.
+const firstBatchEvidence = preCycle();
+const secondBatchEvidence = preCycle();
+secondBatchEvidence.seq = 1;
+secondBatchEvidence.finding_id = "pre-cycle-coderabbit-4483086824";
+secondBatchEvidence.source = { ...secondBatchEvidence.source, comment_id: 4483086824, created_at: "2026-01-01T00:01:30Z", updated_at: "2026-01-01T00:01:30Z", body_digest: digest("second P1 finding") };
+secondBatchEvidence.verification = { ...secondBatchEvidence.verification, reply_id: 4483740369, created_at: "2026-01-01T00:02:30Z", updated_at: "2026-01-01T00:02:30Z", body_digest: digest("second fixed at b") };
+secondBatchEvidence.prev_digest = firstBatchEvidence.digest;
+secondBatchEvidence.digest = createHash("sha256").update(canonical({
+  adjudicated_priority: secondBatchEvidence.adjudicated_priority, finding_id: secondBatchEvidence.finding_id,
+  original_priority: secondBatchEvidence.original_priority, source: secondBatchEvidence.source,
+  verification: secondBatchEvidence.verification, prev_digest: secondBatchEvidence.prev_digest,
+})).digest("hex");
+const batchedExit = await computeIntegrationExit([cleanCycle], 4, { preCycles: [
+  reserved(firstBatchEvidence),
+  reserved(secondBatchEvidence),
+] });
+assert.equal(batchedExit.reason, "last_cycle_clean");
+assert.deepEqual(batchedExit.cycles.map(({ cycle, rounds, clean }) => ({ cycle, rounds, clean })), [{ cycle: 1, rounds: [1], clean: true }]);
+// A conventional fixed P1 in the actual cycle remains gating: this is not a
+// disposition-wide exemption.
+const ordinaryP1 = structuredClone(cleanCycle);
+ordinaryP1.pass.envelope.payload.findings = [{ id: "integration-r1-codex-cloud-1" }];
+ordinaryP1.pass.envelope.payload.codex_cycle.exit_code = 10;
+ordinaryP1.adjudication.doc.adjudications = [{ finding_id: "integration-r1-codex-cloud-1", adjudicated_priority: "P1", disposition: "fix" }];
+const blocked = await computeIntegrationExit([ordinaryP1], 4);
+assert.equal(blocked.reason, "gating_findings");
+assert.equal(blocked.action, "fix");
+for (const mutate of [
+  (entry) => { entry.verification.head = oldHead; },
+  (entry) => { entry.source.created_at = "2026-01-01T00:03:00Z"; },
+  (entry) => { entry.source.updated_at = "2026-01-01T00:03:00Z"; },
+  (entry) => { entry.digest = "0".repeat(64); },
+]) {
+  const bad = preCycle(); mutate(bad);
+  await assert.rejects(
+    () => computeIntegrationExit([cleanCycle], 4, { preCycles: [reserved(bad)] }),
+    (error) => error instanceof ExitIndeterminate && error.code.startsWith("pre-cycle-"),
+  );
+}
+for (const { label, integrationEnteredAt, mutate, expectedCode } of [
+  { label: "equal to source.created_at", integrationEnteredAt: Date.parse("2026-01-01T00:01:00Z"), mutate: () => {}, expectedCode: null },
+  { label: "before source.created_at", integrationEnteredAt: Date.parse("2026-01-01T00:00:30Z"), mutate: () => {}, expectedCode: null },
+  { label: "source 1s before integration entry", integrationEnteredAt: Date.parse("2026-01-01T00:01:01Z"), mutate: () => {}, expectedCode: "pre-cycle-chronology" },
+  {
+    label: "verification 1s before integration entry",
+    integrationEnteredAt: Date.parse("2026-01-01T00:02:00Z"),
+    mutate: (entry) => {
+      entry.source.created_at = "2026-01-01T00:02:00Z";
+      entry.source.updated_at = "2026-01-01T00:02:00Z";
+      entry.verification.created_at = "2026-01-01T00:01:59Z";
+      entry.verification.updated_at = "2026-01-01T00:02:10Z";
+      rechain(entry);
+    },
+    expectedCode: "pre-cycle-chronology",
+  },
+  { label: "missing integrationEnteredAt fails closed", integrationEnteredAt: undefined, mutate: () => {}, expectedCode: "remediation-malformed" },
+]) {
+  const item = preCycle();
+  mutate(item);
+  const entry = { ...reserved(item), integrationEnteredAt };
+  if (expectedCode === null) {
+    const ok = await computeIntegrationExit([cleanCycle], 4, { preCycles: [entry] });
+    assert.equal(ok.action, "settle", label);
+  } else {
+    await assert.rejects(
+      () => computeIntegrationExit([cleanCycle], 4, { preCycles: [entry] }),
+      (error) => error instanceof ExitIndeterminate && error.code === expectedCode,
+      label,
+    );
+  }
+}
+console.log("pre-cycle remediation chronology check OK");
+JS
 
 echo "== harmon-devkit#1239: the shared over-cap authorization predicate =="
 # The corpus covers the engine end to end (capped-clean-at-authorized-round,

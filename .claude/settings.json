@@ -92,11 +92,7 @@
       "Bash(git push origin main)",
       "Bash(git push origin main:*)",
       "Bash(git push -f:*)",
-      "Bash(git push --force:*)",
-      "Bash(gh pr merge)",
-      "Bash(gh pr merge:*)",
-      "Bash(git merge)",
-      "Bash(git merge:*)"
+      "Bash(git push --force:*)"
     ],
     "additionalDirectories": [
       "../harmon-init",

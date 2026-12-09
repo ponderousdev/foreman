@@ -247,14 +247,11 @@ Be precise about what the grant concedes, because it is not nothing. The
 launch line decides the *worker's* gate, and the lines this rule exists to
 permit start a child with no approval layer at all — so an orchestrator that
 can launch a worker can reach anything its own `ask` rules would have stopped
-(this repo asks on `gh pr merge` in the dev devcontainer profile only, through
-its managed-settings drop-in; on any `git merge`/`git pull` that the
-`git-merge-guard` hook cannot verify is an allowed feature-branch operation
-or the one default-branch exception: a configured-upstream `--ff-only` sync with
-an unambiguous operand (a merge beside any other git segment must name the full
-`refs/remotes/<remote>/<branch>`; a pull omits its source or uses
-`refs/heads/<branch>`, since short branch names can resolve to remote tags); on
-`git push origin main`; and on force-pushes, prefix rules: a backstop, not a boundary) simply by asking a child to do it. That is accepted here for two
+(the `git-merge-guard` hook is the primary local gate: API calls require a
+proved read or an explicitly safe write; unknown writes ask. `gh pr merge`,
+remote `gh repo sync` targets, protected/mirror pushes and merge/pull forms
+outside the branch-aware allowlist also ask. Verified feature pushes stay
+silent. `permissions.ask` rules remain a prefix-matching backstop) simply by asking a child to do it. That is accepted here for two
 reasons, neither of which is "it is safe": the orchestrator already holds
 `Bash(task:*)`, an unconditional grant over a checked-out Taskfile, so no new
 capability class is created; and the fan-out brief is trusted by construction
@@ -385,6 +382,46 @@ Per-harness notes that shape the launch line:
 Worker briefs should also say: never set gate or approval variables yourself;
 if a script refuses, stop and report. A capable model will otherwise export
 the variable to get unstuck.
+
+## Sandbox and permission settings (maintainer step)
+
+A sandboxed Claude Code session on macOS cannot run `gh` at all (Go TLS
+verification fails under Seatbelt: `x509: OSStatus -26276`) and cannot reach
+Herdr's control socket, so an orchestrator retries each `herdr`, `gh` and gate
+call unsandboxed and the maintainer answers a prompt per call. What the
+repository ships and what it cannot:
+
+| Prompt | Shipped | Not shipped (why) |
+| --- | --- | --- |
+| `gh api` read in a lane | The merge guard approves one literal GET/HEAD `gh api` call ([security.md](../architecture/security.md#claude-code-permission-prompts-what-the-merge-guard-approves)). `gh issue view`/`pr view`/`pr checks`/`run view`/`search` were already allowed. | A `Bash(gh api:*)` rule admits `-X POST`, `-f` and `--input`. |
+| `git merge --ff-only <full OID>` | Nothing: the guard is already silent on a feature branch and asks on `main` (decision-matrix cases pin both). | Silence is "no opinion", so the normal permission rules still decide. |
+| `herdr`, `gh` (Keychain), `task verify`/`security`/`challenge`/`review` | Nothing. | `sandbox.excludedCommands` and `sandbox.network.allowUnixSockets` apply to every session that loads the file, lane workers included, so a shipped entry runs a lane outside its sandbox. |
+| Public fetch (`curl`, tarballs) | `WebFetch` for documentation. | No `curl` rule can exclude `-X POST`, `-d`, `-o`. |
+
+Give the orchestrator, and only the orchestrator, the escapes it needs by
+launching it with `--settings`, which applies to that session alone and above
+user and project settings. An excluded command still goes through the regular
+permission flow (allow rules, ask rules, the merge guard, the auto-mode
+classifier), and every command in a chained call must match an entry for the
+call to leave the sandbox:
+
+```sh
+claude --settings '{
+  "sandbox": {
+    "network": { "allowUnixSockets": ["<value of $HERDR_SOCKET_PATH>"] },
+    "excludedCommands": ["gh *", "task verify", "task security", "task challenge *", "task review *"]
+  }
+}'
+```
+
+Check the key spellings against the Claude Code settings reference before
+relying on them. `allowUnixSockets` keeps the orchestrator sandboxed and opens
+only Herdr's socket; if it does not take effect, add `"herdr *"` to
+`excludedCommands` instead. The `gh *` entry runs `gh` with the operator's full
+credentials, which is why it belongs in this session and not in a shared file.
+To let lane workers download public upstream source, launch each lane with
+`--settings '{"sandbox":{"network":{"allowedDomains":["codeload.github.com","raw.githubusercontent.com"]}}}'`:
+the sandbox proxy then admits any method to those hosts, with no credentials.
 
 ## Cheat sheet
 

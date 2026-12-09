@@ -26,6 +26,162 @@ trap 'rm -rf "$test_tmp"' EXIT
 mutated="${test_tmp}/agent-registry.json"
 mutated_schema="${test_tmp}/agent-registry.schema.json"
 
+gate_asset=".claude/skills/integrate/assets/trusted-registry.sh"
+policy_reader=".claude/skills/dev-flow-support/assets/devflow-policy.mjs"
+if [ -f "$gate_asset" ] && [ -f "$policy_reader" ]; then
+    command -v jq >/dev/null 2>&1 || fail "jq is required to resolve integration finders"
+    command -v node >/dev/null 2>&1 || fail "node is required to resolve integration finders"
+    # shellcheck source=/dev/null
+    source "$gate_asset"
+
+    check_policy_finders() {
+        local policy="$1" registry_file="$2" slugs="${test_tmp}/finders"
+        node --input-type=module - "$policy_reader" "$policy" >"${test_tmp}/resolved.json" <<'NODE' || return 2
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+const { readBranchPolicy, resolvePolicy } = await import(pathToFileURL(resolve(process.argv[2])))
+console.log(JSON.stringify(resolvePolicy(readBranchPolicy(process.argv[3]))))
+NODE
+        jq -er '.stages.integration.finders | if type == "array" then .[] else error("invalid finders") end' \
+            "${test_tmp}/resolved.json" >"$slugs" || {
+                # jq -e returns 4 for an empty array; distinguish it from invalid output.
+                jq -e '.stages.integration.finders == []' "${test_tmp}/resolved.json" >/dev/null || return 2
+            }
+        if [ ! -s "$slugs" ]; then
+            echo "SKIP: the integration policy names no finders"
+            return 0
+        fi
+        while IFS= read -r slug; do
+            resolve_finder_profile "$registry_file" "$slug" "${test_tmp}/profile.json" || return 1
+        done <"$slugs"
+        echo "PASS: all policy-named integration finders resolve through the gate"
+    }
+
+    check_policy_finders .devflow.toml "$registry" || fail "policy-named finder failed gate resolution"
+    # Preserve the effective list for the existing registry mutations.
+    cp "${test_tmp}/finders" "${test_tmp}/real-finders"
+    while IFS= read -r slug; do
+        for mutation in null-actor missing-mechanism; do
+            node --input-type=module - "$registry" "$mutated" "$slug" "$mutation" <<'NODE' || fail "could not construct $mutation registry fixture"
+import { readFileSync, writeFileSync } from 'node:fs'
+const [input, output, slug, mutation] = process.argv.slice(2)
+const registry = JSON.parse(readFileSync(input, 'utf8'))
+const finder = registry.finders.find((entry) => entry.slug === slug)
+if (mutation === 'null-actor') finder.trusted_actor_id = null
+else delete finder.collection.trigger.mechanism
+writeFileSync(output, JSON.stringify(registry))
+NODE
+            if resolve_finder_profile "$mutated" "$slug" "${test_tmp}/profile.json" >/dev/null 2>&1; then
+                fail "policy-named finder $slug passed gate resolution with $mutation"
+            fi
+            echo "PASS: $slug fails gate resolution with $mutation"
+        done
+    done <"${test_tmp}/real-finders"
+
+    # Self-contained policies exercise the reader without depending on the
+    # consumer's table order or unrelated policy choices.
+    cat >"${test_tmp}/base.toml" <<'TOML' || fail "could not construct fixture policy"
+schema_version = 2
+default_rigor = "standard"
+default_strategy = "plan"
+rigor_order = ["cursory", "light", "standard", "thorough", "deep", "forensic"]
+tier_order = ["local", "economy", "standard", "frontier", "apex"]
+[rigor.standard]
+rounds = "standard"
+breadth = "standard"
+orchestrator_tier = "frontier"
+implementer_tier = "standard"
+challenger_tier = "frontier"
+reviewer_tier = "standard"
+integrator_tier = "economy"
+tier_escalation = true
+[rounds.standard]
+challenge = 0
+review = 0
+integration = 0
+remediation = 4
+min_rounds = 1
+wall_clock_min = 720
+[breadth.standard]
+max_agent_runs = 6
+max_parallel_agents = 3
+[gates]
+round_code = "verify"
+round_docs = "check"
+secret_scan = "security:secrets"
+pre_pr = "security"
+docs_only_paths = ["docs/**"]
+[convergence]
+converged = { all = [{ predicate = "no_gating_findings" }] }
+diverging = { any = [{ predicate = "repeat_after_fix" }] }
+[role.orchestrator]
+families = ["gpt", "claude"]
+tier = "frontier"
+[role.implementer]
+families = ["gpt", "claude"]
+tier = "standard"
+[role.challenger]
+families = ["gpt", "claude"]
+tier = "frontier"
+[role.reviewer]
+families = ["gpt", "claude"]
+tier = "standard"
+[role.integrator]
+families = ["gpt", "claude"]
+tier = "economy"
+[strategy.plan]
+topology = "single-agent"
+planning = "explicit"
+delegation = "optional"
+human_gates = []
+TOML
+    for fixture in absent empty entry; do
+        cp "${test_tmp}/base.toml" "${test_tmp}/${fixture}.toml" || fail "could not construct $fixture policy"
+        printf '\n[stage.integration]\n' >>"${test_tmp}/${fixture}.toml" || fail "could not construct $fixture policy"
+    done
+    printf 'finders = []\n' >>"${test_tmp}/empty.toml" || fail "could not construct empty policy"
+    printf 'finder = [{ id = "codex-cloud" }]\n' >>"${test_tmp}/entry.toml" || fail "could not construct entry policy"
+    for fixture in absent empty entry; do
+        reason="$(
+            node --input-type=module - "$policy_reader" "${test_tmp}/${fixture}.toml" "$registry" <<'NODE'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+try {
+  const { readBranchPolicy, resolvePolicy, crossValidate } = await import(pathToFileURL(resolve(process.argv[2])))
+  const policy = resolvePolicy(readBranchPolicy(process.argv[3]))
+  const registry = JSON.parse(readFileSync(process.argv[4], 'utf8'))
+  const errors = crossValidate(policy, registry, new Set(['verify', 'check', 'security:secrets', 'security']))
+  if (errors.length) throw new Error(errors.join('; '))
+} catch (error) {
+  console.log(error.message)
+  process.exitCode = 1
+}
+NODE
+        )" || fail "fixture $fixture is not a valid policy: $reason"
+    done
+    node --input-type=module - "$registry" "$mutated" <<'NODE' || fail "could not construct null actor fixture"
+import { readFileSync, writeFileSync } from 'node:fs'
+const [registryPath, mutatedPath] = process.argv.slice(2)
+const registry = JSON.parse(readFileSync(registryPath, 'utf8'))
+registry.finders.find((entry) => entry.slug === 'codex-cloud').trusted_actor_id = null
+writeFileSync(mutatedPath, JSON.stringify(registry))
+NODE
+    for fixture in empty absent; do
+        output="$(check_policy_finders "${test_tmp}/${fixture}.toml" "$registry")" || fail "$fixture policy failed"
+        [ "$output" = "SKIP: the integration policy names no finders" ] || fail "$fixture policy did not skip"
+        echo "PASS: $fixture integration policy reports no finders"
+    done
+    entry_status=0
+    check_policy_finders "${test_tmp}/entry.toml" "$mutated" >/dev/null 2>&1 || entry_status=$?
+    [ "$entry_status" -ne 0 ] || fail "finder entry passed gate resolution with null actor"
+    [ "$entry_status" -eq 1 ] || fail "finder entry policy reader failed"
+    check_policy_finders "${test_tmp}/entry.toml" "$registry" >/dev/null || fail "finder entry failed with real registry"
+    echo "PASS: finder entry resolves and rejects a null actor"
+else
+    echo "SKIP: integrate gate or policy reader is not vendored"
+fi
+
 # Exercise the pinned breakdown module itself, with transport responses supplied
 # from this checkout. Consumers without synced breakdown assets skip at runtime.
 breakdown_asset=".agents/skills/breakdown/assets/discover-label-vocabulary.mjs"
@@ -248,7 +404,7 @@ switch (mutation) {
     finder('codex-cloud').invocation = { type: 'taskfile-target', target: 'bogus' }
     break
   case 'local-cli-finder-with-collection':
-    finder('codex-adversarial').collection = { type: 'shepherd-checker', protocol: 'x' }
+    finder('codex-adversarial').collection = structuredClone(finder('codex-cloud').collection)
     break
   case 'local-cli-finder-with-trusted-actor':
     finder('codex-adversarial').trusted_actor_id = '1'
@@ -371,6 +527,12 @@ switch (mutation) {
   case 'harness-effort-off-ladder':
     registry.effort_ladder = registry.effort_ladder.filter((effort) => effort !== 'max')
     break
+  case 'harness-ultra-off-ladder':
+    registry.effort_ladder = registry.effort_ladder.filter((effort) => effort !== 'ultra')
+    break
+  case 'effort-ladder-ultra-out-of-order':
+    registry.effort_ladder = ['minimal', 'low', 'medium', 'high', 'xhigh', 'ultra', 'max']
+    break
   case 'harness-efforts-out-of-order':
     harness('codex-cli').efforts.reverse()
     break
@@ -436,6 +598,9 @@ switch (mutation) {
     ]
     break
   }
+  case 'codex-minimal-on-ladder':
+    harness('codex-cli').efforts.unshift('minimal')
+    break
   case 'effort-ladder-subset':
     registry.effort_ladder = registry.effort_ladder.filter((effort) => effort !== 'minimal')
     for (const entry of registry.harnesses) {
@@ -714,9 +879,15 @@ rejects "a harness with no efforts list" \
 rejects "a harness effort that is not on the ladder" \
     'harness-effort-off-ladder' \
     'harness claude-code declares effort(s) max that are not on effort_ladder'
+rejects "codex-cli ultra missing from the ladder" \
+    'harness-ultra-off-ladder' \
+    'harness codex-cli declares effort(s) ultra that are not on effort_ladder'
+rejects "ultra before max on the ladder" \
+    'effort-ladder-ultra-out-of-order' \
+    'effort_ladder ["minimal","low","medium","high","xhigh","ultra","max"] is out of order'
 rejects "harness efforts out of ladder order" \
     'harness-efforts-out-of-order' \
-    'harness codex-cli efforts ["max","xhigh","high","medium","low","minimal"] are out of ladder order'
+    'harness codex-cli efforts ["ultra","max","xhigh","high","medium","low"] are out of ladder order'
 rejects "a repeated harness effort" \
     'harness-duplicate-effort' \
     'items must be unique'
@@ -744,12 +915,113 @@ if (!ids.every((id) => Number.isInteger(id) && id >= 1)) {
 NODE
     echo "PASS: harmon-init root registry populates trusted_orchestrator_actor_ids with integer ids"
 fi
+
+# ── Root vs template/agent-registry.json.jinja parity (#2047) ───────────────
+# Keep canonical agent-registry.json and template/agent-registry.json.jinja
+# aligned on Gemini model lines/versions/tiers and Antigravity's effort ladder.
+if [ -f template/agent-registry.json.jinja ] && [ "$registry" = "agent-registry.json" ]; then
+    node --input-type=module - "$registry" "template/agent-registry.json.jinja" <<'NODE'
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+
+const [rootPath, templatePath] = process.argv.slice(2)
+const root = JSON.parse(await readFile(rootPath, 'utf8'))
+const templateText = await readFile(templatePath, 'utf8')
+
+// Extract a top-level JSON array property from the Jinja twin without
+// evaluating unrelated Jinja conditionals in other keys (finders, allowlist).
+function extractTopLevelArray(source, key) {
+  const match = new RegExp(`^  "${key}":\\s*\\[`, 'm').exec(source)
+  if (!match) {
+    throw new Error(`${templatePath} is missing top-level "${key}" array`)
+  }
+  const start = match.index + match[0].length - 1
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let index = start; index < source.length; index += 1) {
+    const ch = source[index]
+    if (inString) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+    } else if (ch === '[' || ch === '{') {
+      depth += 1
+    } else if (ch === ']' || ch === '}') {
+      depth -= 1
+      if (depth === 0) {
+        return JSON.parse(source.slice(start, index + 1))
+      }
+    }
+  }
+  throw new Error(`${templatePath} "${key}" array has unterminated brackets`)
+}
+
+function assertGeminiAndAntigravityParity(canonicalRegistry, twinFamilies, twinHarnesses) {
+  const rootGemini = canonicalRegistry.families.find((family) => family.slug === 'gemini')
+  const twinGemini = twinFamilies.find((family) => family.slug === 'gemini')
+  assert.ok(rootGemini, 'canonical registry missing gemini family')
+  assert.ok(twinGemini, 'template registry missing gemini family')
+  assert.deepStrictEqual(
+    twinGemini.models,
+    rootGemini.models,
+    'template/agent-registry.json.jinja gemini models disagree with agent-registry.json'
+  )
+
+  const rootAntigravity = canonicalRegistry.harnesses.find(
+    (harness) => harness.slug === 'antigravity'
+  )
+  const twinAntigravity = twinHarnesses.find((harness) => harness.slug === 'antigravity')
+  assert.ok(rootAntigravity, 'canonical registry missing antigravity harness')
+  assert.ok(twinAntigravity, 'template registry missing antigravity harness')
+  assert.deepStrictEqual(
+    twinAntigravity.efforts,
+    rootAntigravity.efforts,
+    'template/agent-registry.json.jinja antigravity efforts disagree with agent-registry.json'
+  )
+}
+
+const templateFamilies = extractTopLevelArray(templateText, 'families')
+const templateHarnesses = extractTopLevelArray(templateText, 'harnesses')
+
+assertGeminiAndAntigravityParity(root, templateFamilies, templateHarnesses)
+console.log(
+  'PASS: agent-registry.json and template/agent-registry.json.jinja agree on gemini models and antigravity efforts'
+)
+
+const skewedGeminiFamilies = structuredClone(templateFamilies)
+skewedGeminiFamilies.find((family) => family.slug === 'gemini').models.pop()
+assert.throws(
+  () => assertGeminiAndAntigravityParity(root, skewedGeminiFamilies, templateHarnesses),
+  /gemini models disagree/
+)
+console.log('PASS: twin parity check fails when gemini models disagree')
+
+const skewedAntigravityHarnesses = structuredClone(templateHarnesses)
+skewedAntigravityHarnesses.find((harness) => harness.slug === 'antigravity').efforts = []
+assert.throws(
+  () => assertGeminiAndAntigravityParity(root, templateFamilies, skewedAntigravityHarnesses),
+  /antigravity efforts disagree/
+)
+console.log('PASS: twin parity check fails when antigravity efforts disagree')
+NODE
+fi
 accepts "a registry with no trusted_orchestrator_actor_ids at all (schema-legal; consumers fail closed at the revision in effect)" \
     'allowlist-missing'
 accepts "versions listed newest first (3.8, 3.7, 3.6)" \
     'versions-newest-first'
 accepts "numeric version components compared as numbers (3.10 before 3.9)" \
     'versions-numeric-order'
+accepts "codex-cli declaring minimal when it is on the ladder" \
+    'codex-minimal-on-ladder'
 accepts "an effort_ladder that omits a level but keeps canonical order" \
     'effort-ladder-subset'
 rejects "an empty trusted_orchestrator_actor_ids allowlist" \
