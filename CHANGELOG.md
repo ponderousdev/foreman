@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are intentional: release-please maintains a rolling release PR from
 conventional commits, and merging it cuts the tag, GitHub release, and this
 changelog (`task release:*` remains as a manual override).
+## [2.8.7](https://github.com/ponderousdev/foreman/compare/v2.8.6...v2.8.7) (2026-12-09)
+
+
+### Bug Fixes
+
+* **template:** apply harmon-init v5.22.4 ([#248](https://github.com/ponderousdev/foreman/issues/248)) ([970fc47](https://github.com/ponderousdev/foreman/commit/970fc47b40108464e99fb739859eaf6de74188a0))
+
 ## [2.8.6](https://github.com/ponderousdev/foreman/compare/v2.8.5...v2.8.6) (2026-10-25)
 
 
