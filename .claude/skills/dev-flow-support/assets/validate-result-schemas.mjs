@@ -151,8 +151,9 @@
 // violation (one per line) otherwise. A usage error (bad kind, missing
 // file, a paired flag given alone, or a --receipt-required flag missing)
 // exits 2.
+import { isRunStage, isAllowedStageEdge } from './dev-flow-exit.mjs'
 import { pathMatches } from './lib/fence-match.mjs'
-import { planGraph, itemRepository, repository } from './run-record.mjs'
+import { planGraph, issueKey, itemRepository, repository } from './run-record.mjs'
 import { validateCapAuthorizations } from './lib/cap-authorizations.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -351,7 +352,7 @@ function checkBriefFacts(instance, errors) {
   for (const entry of overlaps) {
     // Every entry must first parse as the builder's canonical lane tuple.
     // Free-form prose cannot bypass the identity comparison.
-    const identity = /^lane `([^`\r\n]+)` \((?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#([1-9][0-9]*), branch `([^`\r\n]+)`, wave [1-9][0-9]*\)(?: [^\r\n]+)?$/.exec(entry)
+    const identity = /^lane `([^`\r\n]+)` \((?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#([1-9][0-9]*), branch `([^`\r\n]+)`(?:, wave [1-9][0-9]*)?\)(?: [^\r\n]+)?$/.exec(entry)
     if (!identity) {
       errors.push('$brief.live_lane_overlaps: non-canonical lane tuple')
       continue
@@ -1406,7 +1407,7 @@ function checkAppliedDispositionsIntegrationRound(payload, errors) {
 // checkIntegratorCleanVerdict — a `clean` verdict is a claim about the
 // WHOLE payload, not just its own field: at least one check must actually
 // have run (AGENTS.md's readiness gate: an empty check list is
-// indeterminate, not a pass) and every one of them green-or-skipped, no
+// indeterminate, not a pass) and every required check must pass, no
 // thread may be left unanswered, the Codex cycle (if any) must itself be
 // clean, and every finding raised must be accounted for by an applied
 // disposition of `decline` or `file` specifically — `fix`/`restructure`/
@@ -1420,14 +1421,20 @@ function checkIntegratorCleanVerdict(payload, errors) {
   if (!Array.isArray(payload.checks) || payload.checks.length === 0) {
     errors.push('$result.payload.checks: must be non-empty when verdict is clean — an empty check list is indeterminate, not a pass')
   }
-  for (const check of payload.checks ?? []) {
+  // The Actions-only fallback marks every row required=false when the
+  // required set is unknown. Only a classified rollup can excuse failures.
+  const checks = payload.checks ?? []
+  const advisoryBuckets = checks.some((check) => check.required)
+    ? ['pass', 'skipping', 'fail', 'cancel']
+    : ['pass', 'skipping']
+  for (const check of checks) {
     if (check.required === true) {
       if (check.bucket !== 'pass') {
         errors.push(
           `$result.payload.checks: ${check.name} is required but has bucket ${JSON.stringify(check.bucket)}, incompatible with verdict clean`
         )
       }
-    } else if (check.bucket !== 'pass' && check.bucket !== 'skipping') {
+    } else if (!advisoryBuckets.includes(check.bucket)) {
       errors.push(
         `$result.payload.checks: ${check.name} has bucket ${JSON.stringify(check.bucket)}, incompatible with verdict clean`
       )
@@ -2130,32 +2137,6 @@ function checkSettlementReferenceType(document, errors) {
   }
 }
 
-// ALLOWED_EDGES — the run-span subset of docs/product/domain.md's "Dev
-// flow" lifecycle (§ Lifecycles, the `stateDiagram-v2` under "Dev flow —
-// the lifecycle of one change"): stages 1-10 (kickoff..integration, the
-// run's own defined span — see run.schema.json's stage enum $comment),
-// with every `--> escalate` edge from that diagram deliberately excluded,
-// since `escalate` is not itself a stage_transitions value — an escalated
-// run instead ends its last real transition's `exit` and sets
-// `outcome: "escalated"` (already enforced below, unrelated to this
-// table). This is an exact transcription, not a derived "any forward
-// index" approximation: challenge, for instance, can reach review or loop
-// back to implement, but — unlike a plain monotonic-index rule would
-// allow — can never jump straight to security or integration, because the
-// diagram draws no such edge.
-const ALLOWED_EDGES = {
-  kickoff: new Set(['claim']),
-  claim: new Set(['explore', 'plan', 'implement']),
-  explore: new Set(['plan']),
-  plan: new Set(['implement']),
-  implement: new Set(['verify', 'integration']),
-  verify: new Set(['challenge', 'review', 'security']),
-  challenge: new Set(['implement', 'review', 'security']),
-  review: new Set(['implement', 'security']),
-  security: new Set(['integration', 'implement']),
-  integration: new Set(['implement'])
-}
-
 // checkStageTransitionsOrder — array-wide coherence the schema's minItems/
 // per-entry required/enum keywords cannot express (no positional "first
 // item" or "permitted-edge-between-siblings" keyword in this subset
@@ -2182,13 +2163,13 @@ function checkStageTransitionsOrder(document, errors) {
       `$run.stage_transitions[0].stage: must be "kickoff" (the run's first transition), found ${JSON.stringify(transitions[0].stage)}`
     )
   }
-  let previousStage = Object.hasOwn(ALLOWED_EDGES, transitions[0].stage) ? transitions[0].stage : null
+  let previousStage = isRunStage(transitions[0].stage) ? transitions[0].stage : null
   let everVisitedIntegration = previousStage === 'integration'
   for (let index = 1; index < transitions.length; index += 1) {
     const transition = transitions[index]
-    if (!Object.hasOwn(ALLOWED_EDGES, transition.stage)) continue
+    if (!isRunStage(transition.stage)) continue
     if (previousStage !== null) {
-      const edgeListed = ALLOWED_EDGES[previousStage].has(transition.stage)
+      const edgeListed = isAllowedStageEdge(previousStage, transition.stage)
       // implement -> integration is the diagram's REMEDIATION RETURN edge
       // ("remediation fix verified and pushed") — it presupposes a prior
       // trip to integration to remediate FROM. On the run's first pass
@@ -2691,7 +2672,10 @@ function planPredecessors(plan) {
 function checkPlanCoherence(document, errors, previousPlan) {
   const issues = Array.isArray(document.issues) ? document.issues : []
   const overlaps = Array.isArray(document.overlaps) ? document.overlaps : []
-  const waves = Array.isArray(document.waves) ? document.waves : []
+  // A plan without waves dispatches from the ready set (blocked_by and
+  // candidate_files); one with waves keeps the wave rules below.
+  const waved = Array.isArray(document.waves)
+  const waves = waved ? document.waves : []
   const lanes = Array.isArray(document.lanes) ? document.lanes : []
 
   for (const number of duplicates(issues.map((issue) => issue.number))) {
@@ -2753,8 +2737,102 @@ function checkPlanCoherence(document, errors, previousPlan) {
       waveByIssue.set(issueNumber, wave.number)
     }
   }
-  for (const issueNumber of expectedIssues) {
+  for (const issueNumber of waved ? expectedIssues : []) {
     if (!waveByIssue.has(issueNumber)) errors.push(`$plan.waves: dispatchable issue ${issueNumber} is not assigned to a wave`)
+  }
+  for (const [index, lane] of [...lanes, ...retained.map((entry) => entry.lane)].entries()) {
+    const field = index < lanes.length ? `lanes[${index}]` : `retained_lanes[${index - lanes.length}].lane`
+    if (waved && lane.wave === undefined) errors.push(`$plan.${field}.wave: required when the plan declares waves`)
+    if (!waved && lane.wave !== undefined) errors.push(`$plan.${field}.wave: the plan declares no waves`)
+  }
+
+  // Batches: each (repository, branch) once; members are known issues of the
+  // batch's repository, and an issue belongs to at most one open (filling or
+  // sealed) batch. Landed and retired batches are history.
+  const batches = Array.isArray(document.batches) ? document.batches : []
+  const batchKey = (repo, branch) => `${repo ?? ''}:${branch}`
+  const batchByKey = new Map()
+  const openBatchByIssue = new Map()
+  for (const [index, batch] of batches.entries()) {
+    const repo = itemRepository(document, batch)
+    const key = batchKey(repo, batch.branch)
+    if (batchByKey.has(key)) errors.push(`$plan.batches[${index}].branch: duplicate batch ${JSON.stringify(batch.branch)}`)
+    batchByKey.set(key, batch)
+    for (const number of duplicates(batch.issues || [])) errors.push(`$plan.batches[${index}].issues: duplicate issue ${number}`)
+    for (const number of new Set(batch.issues || [])) {
+      const member = issueKey(document, number, batch.repo)
+      if (!issueByNumber.has(member)) errors.push(`$plan.batches[${index}].issues: unknown issue ${number} in the batch's repository`)
+      if (!['filling', 'sealed'].includes(batch.state)) continue
+      const other = openBatchByIssue.get(member)
+      if (other !== undefined) errors.push(`$plan.batches[${index}].issues: issue ${number} is already in open batch ${JSON.stringify(other)}`)
+      else openBatchByIssue.set(member, batch.branch)
+    }
+  }
+  // A lane's base is the default branch or a batch the plan declares. A lane
+  // branch is never a batch branch. An active lane (live, or retained holding
+  // a Working slot) of an open batch's member starts from that batch; a filling
+  // batch accepts new issues, a sealed one only fixes for its members, and
+  // landed or retired ones nothing. An idle retained lane keeps the base it
+  // recorded.
+  const laneRecords = [
+    ...lanes.map((lane, index) => ({ lane, field: `lanes[${index}]`, active: 'live' })),
+    ...retained.map((entry, index) => ({ lane: entry.lane, field: `retained_lanes[${index}].lane`, active: entry.state === 'working' ? 'working' : null })),
+  ]
+  for (const { lane, field, active } of laneRecords) {
+    const repo = itemRepository(document, lane)
+    if (batchByKey.has(batchKey(repo, lane.branch))) {
+      errors.push(`$plan.${field}.branch: ${JSON.stringify(lane.branch)} is a batch branch, not a lane branch`)
+    }
+    const memberOf = openBatchByIssue.get(lane.issue)
+    if (active && memberOf !== undefined && (lane.base?.kind !== 'batch' || lane.base.branch !== memberOf)) {
+      errors.push(`$plan.${field}.base: issue ${lane.issue} is a member of batch ${JSON.stringify(memberOf)} and must start from it`)
+    }
+    if (lane.base?.kind !== 'batch') continue
+    const batch = batchByKey.get(batchKey(repo, lane.base.branch))
+    if (!batch) {
+      errors.push(`$plan.${field}.base: batch ${JSON.stringify(lane.base.branch)} is not declared in the lane's repository`)
+      continue
+    }
+    if (!active) continue
+    if (!['filling', 'sealed'].includes(batch.state)) {
+      errors.push(`$plan.${field}.base: ${active} lane cannot start from ${batch.state} batch ${JSON.stringify(lane.base.branch)}`)
+    } else if (batch.state === 'sealed' && !(batch.issues || []).some((number) => issueKey(document, number, batch.repo) === lane.issue)) {
+      errors.push(`$plan.${field}.base: sealed batch ${JSON.stringify(lane.base.branch)} accepts no new issues; issue ${lane.issue} is not a member`)
+    }
+  }
+
+  // In a plan without waves a lane is recorded at dispatch: each blocked_by
+  // prerequisite of its issue is `done` (any closed issue); a handed-off prerequisite
+  // with an unmerged PR is not enough. An overlap's merge dependency may be
+  // recorded for a lane that is not yet provisioned, so `plan-revise.mjs
+  // ready` applies it before provisioning instead. The plan schema's batch
+  // shape (#2392) keeps its one exception, dormant while writers refuse batch
+  // bases (#2275): a prerequisite in the lane's own open base batch, or in a
+  // sealed batch while that base is filling.
+  if (!waved) for (const [index, lane] of lanes.entries()) {
+    const base = lane.base?.kind === 'batch' ? batchByKey.get(batchKey(itemRepository(document, lane), lane.base.branch)) : undefined
+    for (const blocker of issueByNumber.get(lane.issue)?.blocked_by || []) {
+      if (issueByNumber.get(blocker)?.verdict === 'done') continue
+      const holder = batches.find((batch) => ['filling', 'sealed'].includes(batch.state) &&
+        (batch.issues || []).some((number) => issueKey(document, number, batch.repo) === blocker))
+      if (base && holder && (holder === base || (holder.state === 'sealed' && base.state === 'filling'))) continue
+      errors.push(`$plan.lanes[${index}]: issue ${lane.issue} has a lane while its prerequisite ${blocker} is not done`)
+    }
+  }
+
+  // An open (filling or sealed) batch branch coexists as a Git ref with the
+  // lane branches and other open batch branches of its repository, so neither
+  // name may be a path prefix of the other (batch/a and batch/a/b). Pairs with
+  // no open batch, and so every plan without batches, are not checked.
+  const refs = [
+    ...batches.filter((batch) => ['filling', 'sealed'].includes(batch.state)).map((batch) => ({ item: batch, open: true })),
+    ...laneRecords.map((record) => ({ item: record.lane, open: false })),
+  ].filter(({ item }) => typeof item.branch === 'string')
+    .map(({ item, open }) => ({ repo: itemRepository(document, item) ?? '', branch: item.branch, open }))
+  for (const ref of refs) for (const other of refs) {
+    if ((ref.open || other.open) && ref.repo === other.repo && other.branch.startsWith(`${ref.branch}/`)) {
+      errors.push(`$plan: branch ${JSON.stringify(other.branch)} cannot coexist with branch ${JSON.stringify(ref.branch)} as a Git ref`)
+    }
   }
 
   // Preference order may advance on handoff; code dependencies still need
@@ -2804,11 +2882,13 @@ function checkPlanCoherence(document, errors, previousPlan) {
     if (laneByIssue.has(lane.issue)) errors.push(`$plan.lanes: issue ${lane.issue} has more than one lane`)
     laneByIssue.set(lane.issue, lane)
     const plannedWave = waveByIssue.get(lane.issue)
-    if (plannedWave !== undefined && lane.wave !== plannedWave) {
+    if (plannedWave !== undefined && lane.wave !== undefined && lane.wave !== plannedWave) {
       errors.push(`$plan.lanes[${index}].wave: ${lane.wave} does not match issue ${lane.issue}'s wave ${plannedWave}`)
     }
   }
-  for (const issueNumber of expectedIssues) {
+  // A plan without waves records a lane only at dispatch, so a waiting issue
+  // has none; a waved plan assigns every dispatchable issue a lane up front.
+  for (const issueNumber of waved ? expectedIssues : []) {
     if (!laneByIssue.has(issueNumber)) errors.push(`$plan.lanes: dispatchable issue ${issueNumber} has no lane assignment`)
   }
   for (const [index, lane] of lanes.entries()) {
@@ -2983,8 +3063,11 @@ function checkPlanCoherence(document, errors, previousPlan) {
     errors.push('$plan.overlaps: merge-dependency graph must be acyclic')
   }
 
+  // A wave-less plan has every live lane, and every retained lane holding a
+  // Working slot, of a repository in flight together.
+  const fenceOwners = waved ? lanes : [...lanes, ...retained.filter((entry) => entry.state === 'working').map((entry) => entry.lane)]
   const effectiveFenceByLane = new Map(
-    lanes.map((lane) => [
+    fenceOwners.map((lane) => [
       lane.lane,
       [
         ...(lane.fence || []).map((item) => (typeof item === 'string' ? item : item?.path)).filter(Boolean),
@@ -2992,14 +3075,16 @@ function checkPlanCoherence(document, errors, previousPlan) {
       ],
     ]),
   )
+  // Waved plans own literal fence paths per wave.
   const literalFenceOwnersByWave = new Map()
-  for (const lane of lanes) {
-    const literalFenceOwner = literalFenceOwnersByWave.get(`${itemRepository(document, lane) ?? ""}:${lane.wave}`) || new Map()
-    literalFenceOwnersByWave.set(`${itemRepository(document, lane) ?? ""}:${lane.wave}`, literalFenceOwner)
+  for (const lane of fenceOwners) {
+    const scope = waved ? lane.wave : 'live'
+    const literalFenceOwner = literalFenceOwnersByWave.get(`${itemRepository(document, lane) ?? ""}:${scope}`) || new Map()
+    literalFenceOwnersByWave.set(`${itemRepository(document, lane) ?? ""}:${scope}`, literalFenceOwner)
     for (const path of effectiveFenceByLane.get(lane.lane) || []) {
       const owner = literalFenceOwner.get(path)
       if (owner) {
-        errors.push(`$plan.lanes: byte-identical effective-fence path ${JSON.stringify(path)} must not belong to lanes ${JSON.stringify(owner)} and ${JSON.stringify(lane.lane)} in wave ${lane.wave}`)
+        errors.push(`$plan.lanes: byte-identical effective-fence path ${JSON.stringify(path)} must not belong to lanes ${JSON.stringify(owner)} and ${JSON.stringify(lane.lane)} ${waved ? `in wave ${lane.wave}` : 'among live and Working lanes'}`)
       } else {
         literalFenceOwner.set(path, lane.lane)
       }
@@ -3015,7 +3100,7 @@ function checkDispatchPlan(document, errors) {
   for (const revision of wireRevisions) {
     const plan = revision.plan
     try {
-      const qualified = [...(plan.issues ?? []), ...(plan.lanes ?? []), ...(plan.overlaps ?? []), ...(plan.merge_queue ?? [])].some((item) => item.repo !== undefined) ||
+      const qualified = [...(plan.issues ?? []), ...(plan.lanes ?? []), ...(plan.overlaps ?? []), ...(plan.merge_queue ?? []), ...(plan.batches ?? [])].some((item) => item.repo !== undefined) ||
         (plan.waves ?? []).some((wave) => wave.issues.some((id) => typeof id === 'string'))
       if (qualified && plan.repo === undefined) throw new Error('repository-qualified plan requires conductor repo')
       if (plan.repo !== undefined) {
@@ -3060,6 +3145,11 @@ function checkDispatchPlan(document, errors) {
           throw new Error('conductor lane base_sha must match plan base_sha')
         }
       }
+      // Batch identities normalize here so a malformed one is reported, not thrown.
+      for (const batch of plan.batches ?? []) {
+        itemRepository(plan, batch)
+        for (const number of batch.issues ?? []) issueKey(plan, number, batch.repo)
+      }
       revisions.push({ ...revision, plan: planGraph(plan) })
     } catch (error) {
       errors.push(`$plan.revisions[${revision.seq}].plan: ${error.message}`)
@@ -3070,6 +3160,7 @@ function checkDispatchPlan(document, errors) {
   const pinnedLaneProfiles = new Map()
   const pinnedRetainedProfiles = new Map()
   let laneProfilesRecorded = false
+  let wavesRecorded = false
   // Tracks revisions[seq-1].at across the loop below (this whole document is
   // one plan's revision history, so "the preceding revision" is unambiguous)
   // and the first revision's canonical policy/dispatcher, so a newly
@@ -3105,6 +3196,12 @@ function checkDispatchPlan(document, errors) {
           errors.push(`$plan.revisions[${revision.seq}].plan.waves: wave ${prior.number} released may change only with a wave-release: reason`)
         }
       }
+    }
+    // Removing waves would lift an unreleased wave's gate without a
+    // wave-release revision, so a plan that has waves keeps them.
+    if (Array.isArray(revision.plan.waves)) wavesRecorded = true
+    else if (wavesRecorded) {
+      errors.push(`$plan.revisions[${revision.seq}].plan.waves: must remain present across revision history once recorded`)
     }
     previousPlan = revision.plan
     const policyJson = canonicalJsonForDigest(revision.plan.policy)

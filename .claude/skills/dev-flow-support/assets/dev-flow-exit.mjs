@@ -23,7 +23,7 @@
 //     [--merge-base-policy <file> | --merge-base-policy-absent] \
 //     [--current-head <sha>] [--history <file> | --repo-root <dir>] \
 //     [--heads <file>] [--closure <dir>] [--validator <path>]
-//     [--verification-only] [--json]
+//     [--verification-only] [--receipts-partial] [--json]
 //
 // No --registry / --merge-base-registry / --task-targets here on purpose:
 // exit computation reads the RESOLVED policy shape (rounds, convergence,
@@ -267,6 +267,9 @@ function loadRunDir(dir) {
   const runRecordPath = path.join(dir, "run.json");
   if (!existsSync(runRecordPath)) throw new ExitIndeterminate(`run directory ${dir} has no run.json`);
   const runRecord = loadJson(runRecordPath);
+  if (Object.hasOwn(runRecord, "receipts_partial")) {
+    throw new ExitIndeterminate("run.json must not contain receipts_partial — only the caller can select partial receipts");
+  }
   // `receipts` is read by several callers before validateReceipts ever gets
   // to apply its own Array.isArray guard — latestActiveStage's for...of is
   // the first — so a present-but-non-array value threw a raw TypeError, and
@@ -352,7 +355,50 @@ function validateAdjudicationSchema(validatorPath, adjFile, passFiles) {
 // Receipt validation: run binding, chronology, finding-id uniqueness
 // ---------------------------------------------------------------------------
 
-function validateReceipts(runRecord, passes, { validatorPath, tmpDir }) {
+// Run-span edges shared with checkStageTransitionsOrder in the schema
+// validator. Escalation is an outcome. Full-run history and policy-dependent
+// skips are checked separately by the readers that have that context.
+const ALLOWED_EDGES = {
+  kickoff: new Set(["claim"]),
+  claim: new Set(["explore", "plan", "implement"]),
+  explore: new Set(["plan"]),
+  plan: new Set(["implement"]),
+  implement: new Set(["verify", "integration"]),
+  verify: new Set(["challenge", "review", "security"]),
+  challenge: new Set(["implement", "review", "security"]),
+  review: new Set(["implement", "security"]),
+  security: new Set(["integration", "implement"]),
+  integration: new Set(["implement"]),
+};
+
+function isRunStage(stage) {
+  return typeof stage === "string" && Object.hasOwn(ALLOWED_EDGES, stage);
+}
+
+function isAllowedStageEdge(from, to) {
+  return isRunStage(from) && ALLOWED_EDGES[from].has(to);
+}
+
+// Retro's comment projection can omit stages between different round
+// stages. A mid-run start alone does not imply gaps between receipts.
+function receiptTransitions(runRecord, receiptsPartial = false) {
+  const receipts = Array.isArray(runRecord.receipts) ? runRecord.receipts : [];
+  const transitions = [];
+  for (const [seq, receipt] of receipts.entries()) {
+    if (receipt?.kind !== "transition") continue;
+    if (!isRunStage(receipt.stage)) throw new ExitIndeterminate(`run.json transition at seq ${seq} names unknown stage ${JSON.stringify(receipt.stage)}`);
+    const previous = transitions.at(-1);
+    if (previous && (!receiptsPartial || previous.stage === receipt.stage) && !isAllowedStageEdge(previous.stage, receipt.stage)) {
+      throw new ExitIndeterminate(
+        `run.json receipts contain illegal transition ${JSON.stringify(previous.stage)} -> ${JSON.stringify(receipt.stage)} (seq ${previous.seq}, ${seq})`,
+      );
+    }
+    transitions.push({ ...receipt, seq });
+  }
+  return transitions;
+}
+
+function validateReceipts(runRecord, passes, { validatorPath, tmpDir, receiptsPartial = false }) {
   // A run record with no trusted identity of its own cannot bind anything
   // to it — every pass's run/initiated_by check below would otherwise
   // silently short-circuit to "nothing to compare against, so accept",
@@ -365,6 +411,7 @@ function validateReceipts(runRecord, passes, { validatorPath, tmpDir }) {
   }
   const diagnostics = [];
   const receipts = Array.isArray(runRecord.receipts) ? runRecord.receipts : [];
+  const transitionsInOrder = receiptTransitions(runRecord, receiptsPartial);
   const passSeqByName = new Map();
   receipts.forEach((r, idx) => {
     if (r.kind !== "pass") return;
@@ -395,34 +442,6 @@ function validateReceipts(runRecord, passes, { validatorPath, tmpDir }) {
   for (const [name, seq] of passSeqByName) {
     if (!passNamesOnDisk.has(name)) {
       throw new ExitIndeterminate(`run.json receipts name pass "${name}" (seq ${seq}) but no matching file exists under passes/ — receipt without evidence`);
-    }
-  }
-  // All transitions in receipt order, regardless of stage — used below to
-  // find whichever stage was ACTIVE immediately before a given pass arrived
-  // (not merely "some transition into this pass's stage happened earlier",
-  // which a stale pass arriving after the run moved on to a later stage
-  // would also satisfy).
-  const transitionsInOrder = receipts
-    .map((r, idx) => ({ ...r, seq: idx }))
-    .filter((r) => r.kind === "transition");
-
-  // Full lifecycle-edge legality (which stage-to-stage transitions are ever
-  // structurally legal — matching run.schema.json's own ALLOWED_EDGES) is
-  // deliberately NOT implemented here: this repo's own stage-regression
-  // valve (AGENTS.md) makes review -> challenge a LEGITIMATE re-entry, so a
-  // naive "no backward transition" rule would reject real trajectories, and
-  // getting the full graph right needs docs/product/domain.md's exact
-  // edges — out of scope for this pass; deferred as a P2 (see the PR's
-  // deferred findings). What IS caught here, cheaply and unambiguously
-  // regardless of which edges are legal: two transitions into the exact
-  // same stage with nothing between them is never meaningful (there is
-  // nothing a repeated "we are now in stage X" transition could legitimately
-  // record that the first one did not already).
-  for (let i = 1; i < transitionsInOrder.length; i++) {
-    if (transitionsInOrder[i].stage === transitionsInOrder[i - 1].stage) {
-      throw new ExitIndeterminate(
-        `run.json receipts contain two consecutive transitions into stage "${transitionsInOrder[i].stage}" (seq ${transitionsInOrder[i - 1].seq}, ${transitionsInOrder[i].seq}) with no transition between them`,
-      );
     }
   }
 
@@ -1730,8 +1749,9 @@ function isGatingEntry(entry) {
 // integrator pass per round (stage integration accepts exactly one --pass),
 // each schema- and run-bound, and each adjudication validated against its
 // own pass. Returns the rounds in ascending order.
-async function loadIntegrationRounds(runDir, validatorPath) {
+function validatedIntegrationPasses(runDir, validatorPath = DEFAULT_VALIDATOR, receiptsPartial = false) {
   const { runRecord } = runDir;
+  receiptTransitions(runRecord, receiptsPartial);
   if (typeof runRecord.run_id !== "string" || !runRecord.run_id) {
     throw integrationIndeterminate("run.json has no run_id — cannot bind any integrator pass to an active run identity", "run-unbound");
   }
@@ -1768,7 +1788,12 @@ async function loadIntegrationRounds(runDir, validatorPath) {
     if (!check.ok) throw integrationIndeterminate(`adjudication ${a.name} is invalid: ${check.message}`, "invalid-adjudication");
     entry.adjudication = a;
   }
-  const rounds = [...byRound.values()].sort((x, y) => x.round - y.round);
+  return [...byRound.values()].sort((x, y) => x.round - y.round);
+}
+
+async function loadIntegrationRounds(runDir, validatorPath, receiptsPartial = false) {
+  const { runRecord } = runDir;
+  const rounds = validatedIntegrationPasses(runDir, validatorPath, receiptsPartial);
   const { checkerCycleHistory } = await import("./lib/checker-cycle-history.mjs");
   let history;
   try { history = checkerCycleHistory(runRecord, runDir.directory); }
@@ -1829,12 +1854,81 @@ function firstRetainedReservation(runRecord, dir) {
   return times.length === 0 ? null : Math.min(...times);
 }
 
-function loadRemediationPushes(runRecord, adjudications = [], dir = null, integrationCap = null, requiresCodex = integrationCap !== 0) {
+// A repair is an owner intervention, never an edit to stage history. Re-prove
+// it on every read, using the pass receipts on either side of this exact loop.
+// Looking up a head or finding anywhere in the run would let a later push
+// explain an earlier gap.
+const RECOVERY_PREFIX = "remediation-recovery v1 ";
+
+function recoveredRemediations(record, rounds) {
+  const recovered = new Map();
+  for (const entry of record.interventions ?? []) {
+    if (!entry?.note?.startsWith(RECOVERY_PREFIX)) continue;
+    const refuse = (reason) => {
+      throw integrationIndeterminate(`invalid remediation recovery: ${reason}`, "remediation-recovery-invalid");
+    };
+    let repair;
+    try { repair = JSON.parse(entry.note.slice(RECOVERY_PREFIX.length)); }
+    catch { refuse("malformed record"); }
+    const { index, head, findings } = repair ?? {};
+    const stages = record.stage_transitions ?? [];
+    const target = stages[index];
+    const integrations = stages.flatMap((t, i) => t?.stage === "integration" ? [i] : []);
+    const visit = integrations.indexOf(index);
+    if (entry.kind !== "other" || visit < 1 || target.remediation !== undefined || recovered.has(index)) {
+      refuse("expected one missing remediation at the specified re-entry index");
+    }
+
+    const receipts = record.receipts ?? [];
+    const visits = receipts.flatMap((r, i) => r.kind === "transition" && r.stage === "integration" ? [i] : []);
+    const start = visits[visit];
+    const previous = visits[visit - 1];
+    const prior = integrations[visit - 1];
+    const between = receipts.slice(previous + 1, start);
+    // A return can go through verify and security. Match the entire path,
+    // but collect findings only until the preceding integration visit ends.
+    const path = between.filter((r) => r.kind === "transition");
+    if (receipts[start]?.entered_at !== target.entered_at ||
+        receipts[previous]?.entered_at !== stages[prior].entered_at ||
+        path[0]?.stage !== "implement" || path.length !== index - prior - 1 ||
+        path.some((r, i) => r.stage !== stages[prior + 1 + i].stage ||
+          r.entered_at !== stages[prior + 1 + i].entered_at)) refuse("transition receipts do not match the loop");
+
+    const passes = new Map(rounds.filter((r) => r.pass).map((r) => [r.pass.name, r]));
+    const before = between.slice(0, between.indexOf(path[0])).map((r) => r.kind === "pass" && passes.get(r.file));
+    const after = passes.get(receipts[start + 1]?.file);
+    const completed = (r) => r?.pass?.envelope.status === "completed" &&
+      !integrationCycle(r)?.carried && [0, 10].includes(integrationCycle(r)?.exit_code) &&
+      roundHead(r) === r.pass.envelope.head;
+    if (receipts[start + 1]?.kind !== "pass" || !completed(after) || roundHead(after) !== head ||
+        !(settledAt(after) > realInstant(target.entered_at) && settledAt(after) <= realInstant(entry.at)) ||
+        (stages[index + 1] && settledAt(after) > realInstant(stages[index + 1].entered_at))) {
+      refuse("head must match the first completed review of the re-entry");
+    }
+    if (!before.length || before.some((r) => !completed(r) || r.round >= after.round ||
+        integrationCycle(r).cycle >= integrationCycle(after).cycle || roundHead(r) === head ||
+        settledAt(r) < realInstant(stages[prior].entered_at) || settledAt(r) > realInstant(stages[prior + 1].entered_at) ||
+        (!r.adjudication && r.pass.envelope.payload.findings.length))) {
+      refuse("missing or inconsistent preceding review evidence");
+    }
+    const fixed = before.flatMap((r) => (r.adjudication?.doc.adjudications ?? [])
+      .filter((e) => ["fix", "restructure", "delete"].includes(e.disposition)).map((e) => e.finding_id));
+    if (!Array.isArray(findings) || !fixed.length || findings.length !== fixed.length ||
+        new Set(findings).size !== findings.length || fixed.some((id) => !findings.includes(id))) {
+      refuse("finding ids must match the preceding integration fixes");
+    }
+    recovered.set(index, { head, findings });
+  }
+  return recovered;
+}
+
+function loadRemediationPushes(runRecord, rounds, adjudications = [], dir = null, integrationCap = null, requiresCodex = integrationCap !== 0) {
   const transitions = runRecord.stage_transitions ?? [];
   if (!Array.isArray(transitions)) {
     throw integrationIndeterminate("run.json's stage_transitions is present but not an array — remediation pushes cannot be read", "remediation-malformed");
   }
   const pushes = [];
+  const recovered = recoveredRemediations(runRecord, rounds);
   const preCycles = [];
   const admissions = dir ? retainedPreCycleAdmissions(runRecord, dir) : new Map();
   // A disabled or optional Codex finder has no cycle to reserve. Its narrow
@@ -1851,7 +1945,7 @@ function loadRemediationPushes(runRecord, adjudications = [], dir = null, integr
     const priorIntegrationEntry = lastIntegrationTransition;
     const reentry = t?.stage === "integration" && priorIntegrationEntry !== null;
     if (t?.stage === "integration") lastIntegrationTransition = t;
-    const rem = t?.remediation;
+    const rem = recovered.has(index) ? recovered.get(index) : t?.remediation;
     if (rem === undefined) {
       if (reentry) unrecorded++;
       continue;
@@ -2012,6 +2106,9 @@ function assembleIntegrationCycles(rounds, accounting, settlements) {
       if (cc.cycle !== ordinal && cc.cycle !== ordinal + 1 && !spentGap) {
         throw integrationIndeterminate(`integration round ${r.round} reports cycle ${cc.cycle} after cycle ${ordinal} — cycle ordinals run 1, 2, 3, … with a carry or retry repeating the current one`, "cycle-sequence");
       }
+      // Even a timeout advances the ordinal. A later completion of this
+      // same cycle will no longer see the settlement gap.
+      if (spentGap) streak = 0;
       ordinal = cc.cycle;
     }
     const completed = cc !== null && !cc.carried && (cc.exit_code === 0 || cc.exit_code === 10);
@@ -2190,8 +2287,11 @@ async function computeIntegrationExit(rounds, integrationCap, { pushes = [], pre
     }
   }
 
+  const latest = cycles.at(-1);
+  const trailingSettled = Boolean(latest) && settlements.cycles.some((cycle) => cycle.cycle > latest.cycle);
+  const effectiveStreak = trailingSettled ? 0 : streak;
   const summary = cycles.map((c) => ({ cycle: c.cycle, rounds: c.rounds, head: c.head, clean: c.clean, tell: isTell(c) }));
-  const base = { stage: "integration", rounds_counted: cycles.length, next_round: null, clean_streak: streak, cycles: summary };
+  const base = { stage: "integration", rounds_counted: cycles.length, next_round: null, clean_streak: effectiveStreak, cycles: summary };
   if (ceiling > integrationCap) base.authorized_ceiling = ceiling;
   if (awaiting !== null) base.incomplete_round = awaiting;
   if (integrationCap === 0) {
@@ -2200,11 +2300,17 @@ async function computeIntegrationExit(rounds, integrationCap, { pushes = [], pre
     }
     return { ...base, outcome: "capped", reason: "disabled", action: "advance" };
   }
-  const latest = cycles.at(-1);
   if (awaiting !== null) return { ...base, outcome: "continue", reason: "awaiting_adjudication", action: "adjudicate" };
   if (!latest) {
     if (settledSpend >= ceiling) return { ...base, outcome: "capped", reason: "cap_reached_without_completed_cycle", action: "escalate" };
     const ordinal = settlements.cycles.reduce((last, cycle) => Math.max(last, cycle.cycle), 0);
+    return { ...base, outcome: "continue", reason: "no_completed_cycle", action: "dispatch", next_round: ordinal + 1 };
+  }
+  if (trailingSettled) {
+    if (Math.max(latest.charged, settledSpend) >= ceiling) {
+      return { ...base, outcome: "capped", reason: "cap_reached_without_completed_cycle", action: "escalate" };
+    }
+    const ordinal = settlements.cycles.reduce((last, cycle) => Math.max(last, cycle.cycle), latest.cycle);
     return { ...base, outcome: "continue", reason: "no_completed_cycle", action: "dispatch", next_round: ordinal + 1 };
   }
   if (isTell(latest)) {
@@ -2233,8 +2339,9 @@ async function integrationExitForRunDir(dir, { integrationCap, validatorPath = D
   }
   const { codexRequired } = await import("./lib/integration-finder-requirements.mjs");
   const requiresCodex = codexRequired(runDir.runRecord, policy, integrationCap);
-  return computeIntegrationExit(await loadIntegrationRounds(runDir, validatorPath), integrationCap, {
-    ...loadRemediationPushes(runDir.runRecord, runDir.adjudications, dir, integrationCap, requiresCodex), run: runDir.runRecord, recordDir: dir, requiresCodex,
+  const rounds = await loadIntegrationRounds(runDir, validatorPath);
+  return computeIntegrationExit(rounds, integrationCap, {
+    ...loadRemediationPushes(runDir.runRecord, rounds, runDir.adjudications, dir, integrationCap, requiresCodex), run: runDir.runRecord, recordDir: dir, requiresCodex,
   });
 }
 
@@ -2478,7 +2585,7 @@ async function main() {
   // top-level imports, above. Resolves relative to THIS file, same as a
   // static import would; the only difference that matters is WHEN it runs.
   const { parseToml, TomlError } = await import("./lib/toml-lite.mjs");
-  const { resolvePolicy, crossValidate, PolicyError, applyFinderSelection, readBranchPolicy } =
+  const { resolveStagePolicy, PolicyIndeterminate, crossValidate, PolicyError, applyFinderSelection, readBranchPolicy } =
     await import("./devflow-policy.mjs");
   // The over-cap authorization predicate (harmon-devkit#1239), deferred for
   // the same reason as the two modules above.
@@ -2523,8 +2630,11 @@ async function main() {
 
   let resolved;
   try {
-    resolved = resolvePolicy(policyDoc, { rigor: args.rigor, mergeBaseDoc, mergeBasePolicyAbsent });
+    // The stage entry point (harmon-devkit#2268): a schema v3 policy is
+    // accepted and stopped as indeterminate; an older or mixed one is refused.
+    resolved = resolveStagePolicy(policyDoc, { rigor: args.rigor, mergeBaseDoc, mergeBasePolicyAbsent });
   } catch (err) {
+    if (err instanceof PolicyIndeterminate) return indeterminate(args, err.message, "policy-v3-indeterminate");
     if (err instanceof PolicyError || err instanceof TomlError) {
       console.error(`dev-flow-exit: ${err.message}`);
       return 1;
@@ -2546,9 +2656,12 @@ async function main() {
     return 1;
   }
 
+  const receiptsPartial = args["receipts-partial"] === true;
   let runDir;
   try {
     runDir = loadRunDir(args.run);
+    // Stage selection (including stage-not-active) assumes a valid history.
+    receiptTransitions(runDir.runRecord, receiptsPartial);
   } catch (err) {
     if (err instanceof ExitIndeterminate) {
       return indeterminate(args, err.message);
@@ -2565,11 +2678,12 @@ async function main() {
     const requiresCodex = codexRequired(runDir.runRecord, resolved, resolved.rounds.integration);
     let verdict;
     try {
+      const rounds = await loadIntegrationRounds(runDir, args.validator || DEFAULT_VALIDATOR, receiptsPartial);
       verdict = await computeIntegrationExit(
-        await loadIntegrationRounds(runDir, args.validator || DEFAULT_VALIDATOR),
+        rounds,
         resolved.rounds.integration,
         {
-          ...loadRemediationPushes(runDir.runRecord, runDir.adjudications, args.run, resolved.rounds.integration, requiresCodex),
+          ...loadRemediationPushes(runDir.runRecord, rounds, runDir.adjudications, args.run, resolved.rounds.integration, requiresCodex),
           run: runDir.runRecord,
           recordDir: args.run,
           requiresCodex,
@@ -2839,6 +2953,7 @@ async function main() {
     ({ validPasses, diagnostics } = validateReceipts(runDir.runRecord, runDir.passes, {
       validatorPath,
       tmpDir,
+      receiptsPartial,
     }));
   } catch (err) {
     if (err instanceof ExitIndeterminate) {
@@ -3326,6 +3441,11 @@ if (isMain) {
 }
 
 export {
+  RECOVERY_PREFIX,
+  recoveredRemediations,
+  validatedIntegrationPasses,
+  isRunStage,
+  isAllowedStageEdge,
   ExitIndeterminate,
   computeSplitCandidate,
   loadRunDir,

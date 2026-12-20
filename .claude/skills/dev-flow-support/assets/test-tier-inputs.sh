@@ -868,6 +868,133 @@ if (available === '1') {
 NODE
 ok
 
+echo "==> policySummary reads the policy through the reader, v2 and v3 (harmon-devkit#2268)"
+if need_fixtures 3; then
+    v3_policy="$fixture_dir/v3/base.toml"
+    summary_check() {
+        HELPER="$helper" POLICY="$1" node --input-type=module -e "
+const { policySummary } = await import(process.env.HELPER);
+let s;
+try { s = policySummary(process.env.POLICY); } catch (e) { s = { error: e.message }; }
+const check = $2;
+if (!check(s)) { console.error(JSON.stringify(s)); process.exit(1); }
+"
+    }
+    if summary_check "$run_profile_policy" '(s) => s.schema_version === 2 && s.rigors.includes("standard") && s.runs["standardize-repo"]?.strategy === "orchestrate" && Object.keys(s.profiles).length === 0' 2>"$scratch/summary.err"; then
+        ok
+    else
+        fail "a v2 policy summary lists its levels and [run.*] profiles: $(cat "$scratch/summary.err")"
+    fi
+    if summary_check "$v3_policy" '(s) => s.schema_version === 3 && s.rigors.includes("standard") && !s.rigors.includes("by_risk") && s.profiles.fleet?.strategy === "orchestrate" && Object.keys(s.runs).length === 0' 2>"$scratch/summary.err"; then
+        ok
+    else
+        fail "a v3 policy summary lists its levels (never by_risk) and [profile.*] profiles: $(cat "$scratch/summary.err")"
+    fi
+    by_risk_out="$(TRANSLATE_POLICY="$v3_policy" translate '{"labels":["rigor:by_risk"],"authorized_labels":["rigor:by_risk"]}' 2>&1 || true)"
+    if printf '%s' "$by_risk_out" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const o=JSON.parse(s);process.exit(!o.args.includes("by_risk")&&o.warnings.some(w=>w.code==="rigor-label-unknown")?0:1)})' 2>/dev/null; then
+        ok
+    else
+        fail "rigor:by_risk must be ignored as no rigor level on the v3 policy: $by_risk_out"
+    fi
+fi
+
+echo "==> a legacy or v1 merge-base policy still translates, exactly as before (harmon-devkit#2268)"
+# Step 0's first-adoption path runs this helper against the merge-base policy,
+# which can be legacy or v1. Pinned to the output the pre-#2268 helper gave.
+if need_fixtures 2; then
+    exit_fixtures="$repo_root/ai/schemas/fixtures/exit"
+    older_input='{"labels":["rigor:deep","strategy:plan"],"authorized_labels":["rigor:deep","strategy:plan"]}'
+    for row in \
+        'legacy|{"args":[],"warnings":[{"code":"rigor-label-unknown","message":"rigor:deep names no rigor level in the governing policy and is ignored"},{"code":"strategy-label-unknown","message":"strategy:plan names no [strategy.plan] in the governing policy and is ignored"}],"inputs":{"rigor":{"value":null,"source":"default"},"strategy":{"value":null,"source":"default"},"classification":{}}}' \
+        'v1|{"args":["--rigor","deep","--rigor-source=label"],"warnings":[{"code":"strategy-label-unknown","message":"strategy:plan names no [strategy.plan] in the governing policy and is ignored"}],"inputs":{"rigor":{"value":"deep","source":"label"},"strategy":{"value":null,"source":"default"},"classification":{}}}'; do
+        shape="${row%%|*}"
+        want="${row#*|}"
+        older_status=0
+        got="$(TRANSLATE_POLICY="$exit_fixtures/shape-refusal-$shape/policy.toml" translate "$older_input" 2>&1)" || older_status=$?
+        compact="$(printf '%s' "$got" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.stringify(JSON.parse(s)))}catch{console.log(s)}})')"
+        if [ "$older_status" -eq 0 ] && [ "$compact" = "$want" ]; then
+            ok
+        else
+            fail "a $shape policy must translate as before (exit $older_status): $compact"
+        fi
+    done
+fi
+
+echo "==> a malformed governing rigor level is still named, never downgraded (harmon-devkit#2268)"
+if need_fixtures; then
+    scalar_policy="$scratch/scalar-deep.toml"
+    awk 'BEGIN { skip = 0; done = 0 }
+        /^\[rigor\.deep\]/ { skip = 1; next }
+        /^\[/ { skip = 0 }
+        /^\[rigor\./ && !done { print "[rigor]"; print "deep = \"deep\""; print ""; done = 1 }
+        !skip { print }' "$base_policy" >"$scalar_policy"
+    scalar_out="$(TRANSLATE_POLICY="$scalar_policy" translate '{"labels":["rigor:deep"],"authorized_labels":["rigor:deep"]}' 2>&1 || true)"
+    if printf '%s' "$scalar_out" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const a=JSON.parse(s).args;process.exit(a.includes("deep")&&!a.includes("light")?0:1)})' 2>/dev/null; then
+        ok
+    else
+        fail "an authorized rigor:deep over a scalar [rigor] deep must stay deep, never light: $scalar_out"
+    fi
+fi
+
+echo "==> tier-inputs.mjs: the schema v3 rigor inputs (harmon-devkit#2262)"
+# They are v3-only: refused, with their own names, against any other policy
+# (the base policy here is v2, or the built-in fallback in a vendored copy).
+expect_usage_error_input "the start Risk against a v2 policy" '{"risk_at_start":{"value":"high"}}'
+expect_usage_error_input "a confirmed decrease against a v2 policy" '{"risk_decrease_confirmed":"low"}'
+expect_usage_error_input "an accepted Risk against a v2 policy" '{"risk_at_start":{"value":"low"},"risk_accepted":"high"}'
+expect_usage_error_input "an orchestration rigor against a v2 policy" '{"operator":{"orchestration_rigor":"deep"}}'
+v3_policy="$fixture_dir/v3/base.toml"
+# expect_v3_usage_error NAME INPUT — the helper exits 2 on INPUT under the v3 policy.
+expect_v3_usage_error() {
+    local name="$1" input="$2" rc=0
+    printf '%s' "$input" | node "$helper" --policy "$v3_policy" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 2 ]; then ok; else fail "$name: expected exit 2, got $rc"; fi
+}
+if need_fixtures 18; then
+    TRANSLATE_POLICY="$v3_policy" expect_args "the accepted Risk rides beside the start Risk" \
+        '{"risk_at_start":{"value":"low"},"risk_accepted":"critical"}' '["--risk-at-start=low","--risk-accepted=critical"]'
+    TRANSLATE_POLICY="$v3_policy" expect_args "an Enterprise Managed User login is a start actor" \
+        '{"risk_at_start":{"value":"low","actor":"someowner-bot_acme"}}' '["--risk-at-start=low","--risk-at-start-actor=someowner-bot_acme"]'
+    TRANSLATE_POLICY="$v3_policy" expect_args "an EMU bot login is a start actor" \
+        '{"risk_at_start":{"value":"low","actor":"ci_acme[bot]"}}' '["--risk-at-start=low","--risk-at-start-actor=ci_acme[bot]"]'
+    expect_v3_usage_error "a malformed EMU shortcode is not a login" '{"risk_at_start":{"value":"low","actor":"owner__acme"}}'
+    expect_v3_usage_error "a login cannot start with the shortcode" '{"risk_at_start":{"value":"low","actor":"_acme"}}'
+    expect_v3_usage_error "an accepted Risk needs a start Risk" '{"risk_accepted":"high"}'
+    expect_v3_usage_error "an accepted Risk is never unset" '{"risk_at_start":{"value":"low"},"risk_accepted":"none"}'
+    TRANSLATE_POLICY="$v3_policy" expect_args "the start Risk with its setter and trust" \
+        '{"owner_type":"User","labels":["risk:low"],"risk_at_start":{"value":"critical","actor":"octocat","trusted":true}}' \
+        '["--risk=low","--risk-at-start=critical","--risk-at-start-actor=octocat","--risk-at-start-trusted"]'
+    TRANSLATE_POLICY="$v3_policy" expect_args "an untrusted start Risk with no setter, and a confirmed decrease" \
+        '{"risk_at_start":{"value":"none"},"risk_decrease_confirmed":"none"}' '["--risk-at-start=none","--risk-decrease-confirmed=none"]'
+    TRANSLATE_POLICY="$v3_policy" expect_args "organization start values keep their own capitalization" \
+        '{"owner_type":"Organization","fields":{"risk":"Low"},"risk_at_start":{"value":"Critical"},"risk_decrease_confirmed":"Low"}' \
+        '["--risk=low","--risk-at-start=critical","--risk-decrease-confirmed=low"]'
+    TRANSLATE_POLICY="$v3_policy" expect_args "the orchestration rigor rides beside the issue's" \
+        '{"operator":{"rigor":"thorough","orchestration_rigor":"deep"}}' '["--rigor","thorough","--rigor-source=operator","--orchestration-rigor=deep"]'
+    expect_v3_usage_error "a start Risk off the scale" '{"risk_at_start":{"value":"severe"}}'
+    expect_v3_usage_error "a start Risk with an unknown key" '{"risk_at_start":{"value":"low","by":"octocat"}}'
+    expect_v3_usage_error "a start actor that is not a login" '{"risk_at_start":{"value":"low","actor":"--rigor"}}'
+    expect_v3_usage_error "a start trust that is not a boolean" '{"risk_at_start":{"value":"low","trusted":"yes"}}'
+    expect_v3_usage_error "a confirmed decrease off the scale" '{"risk_decrease_confirmed":"lower"}'
+    expect_v3_usage_error "a malformed orchestration rigor" '{"operator":{"orchestration_rigor":"Deep"}}'
+    # End to end: the translation, fed to the reader, keeps a lowered Risk from
+    # lowering the rigor or the effective Risk, and lists the decrease.
+    e2e_args="$(TRANSLATE_POLICY="$v3_policy" translate \
+        '{"owner_type":"User","labels":["risk:low"],"risk_at_start":{"value":"critical","actor":"octocat","trusted":true}}' |
+        node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).args.join("\n")))')"
+    e2e=()
+    while IFS= read -r a; do e2e+=("$a"); done <<<"$e2e_args"
+    e2e_rc=0
+    e2e_out="$(node "$reader" resolve --policy "$v3_policy" "${e2e[@]}" --json 2>&1)" || e2e_rc=$?
+    if [ "$e2e_rc" -eq 3 ] && printf '%s' "$e2e_out" | node -e '
+let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const r=JSON.parse(s);
+process.exit(r.run.rigor.value==="forensic"&&r.run.risk.effective.value==="critical"&&r.exceptions.some((e)=>e.code==="risk-decrease-ignored")?0:1)})'; then
+        ok
+    else
+        fail "a translated lowered Risk must resolve forensic with critical governing (exit $e2e_rc): $(printf '%s' "$e2e_out" | head -5)"
+    fi
+fi
+
 if [ "$skipped" -gt 0 ]; then
     echo "skipped: $skipped case(s) need source-tree fixtures (ai/schemas/fixtures/devflow-conformance), absent in this copy"
 fi

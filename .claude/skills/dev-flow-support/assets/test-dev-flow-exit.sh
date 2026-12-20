@@ -404,7 +404,8 @@ if ! task devflow:policy -- resolve --policy ai/schemas/fixtures/exit/single-rou
     fail "task devflow:policy -- resolve unexpectedly failed"
 fi
 grep -v -e '^::group::' -e '^::endgroup::' "${scratch}/dfp-task-resolve-$$.out" |
-    node -e 'JSON.parse(require("node:fs").readFileSync(0, "utf8"))' || {
+    node -e 'JSON.parse(require("node:fs").readFileSync(0, "utf8"))' ||
+    {
         cat "${scratch}/dfp-task-resolve-$$.out" >&2
         rm -f "${scratch}/dfp-task-resolve-$$.out" "${scratch}/dfp-task-resolve-$$.err"
         fail "task devflow:policy -- resolve --json (its Taskfile ::group::/::endgroup:: wrapper stripped) did not produce valid JSON"
@@ -523,6 +524,42 @@ node -e '
 }
 rm -f "${scratch}/dfe-rounds-$$.out" "${scratch}/dfe-rounds-$$.err"
 
+echo "== #825: a pass cannot hide an illegal edge from any exit reader =="
+node --input-type=module - "${scratch}" <<'NODE'
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { cpSync, readFileSync, writeFileSync } from "node:fs";
+
+const dir = process.argv[2] + "/interleaved";
+cpSync("ai/schemas/fixtures/exit/single-round-clean-converge", dir, { recursive: true });
+const file = dir + "/run/run.json";
+const run = JSON.parse(readFileSync(file, "utf8"));
+run.receipts.push({ kind: "transition", stage: "verify" });
+writeFileSync(file, JSON.stringify(run));
+for (const stage of ["challenge", "review", "integration"]) {
+  const result = spawnSync(process.execPath, [
+    "ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs",
+    "--run", dir + "/run", "--stage", stage, "--policy", dir + "/policy.toml", "--json",
+  ], { encoding: "utf8" });
+  assert.equal(result.status, 2, stage + ": " + result.stderr);
+  const verdict = JSON.parse(result.stdout);
+  assert.equal(verdict.outcome, "indeterminate");
+  assert.match(verdict.reason, /illegal transition "review" -> "verify" \(seq 0, 2\)/);
+}
+NODE
+
+record_challenge_reentry() {
+    node -e '
+      const fs = require("node:fs");
+      const file = process.argv[1];
+      const run = JSON.parse(fs.readFileSync(file, "utf8"));
+      for (const stage of ["implement", "verify", "challenge"]) {
+        run.receipts.push({ kind: "transition", stage });
+      }
+      fs.writeFileSync(file, JSON.stringify(run, null, 2) + "\n");
+    ' "$1"
+}
+
 echo "== harmon-devkit#1001 review round 1: indeterminate results carry an additive machine-readable code =="
 # --stage review requested while the trusted receipt sequence's active stage
 # is still "challenge" (a nonzero-cap stage, not disabled) is the one call
@@ -531,13 +568,7 @@ echo "== harmon-devkit#1001 review round 1: indeterminate results carry an addit
 # string-matching the free-text reason.
 code_dir="$(mktemp -d)"
 cp -r "ai/schemas/fixtures/exit/single-round-clean-converge/." "${code_dir}/"
-node -e '
-  const fs = require("node:fs");
-  const file = process.argv[1];
-  const run = JSON.parse(fs.readFileSync(file, "utf8"));
-  run.receipts.push({ kind: "transition", stage: "challenge" });
-  fs.writeFileSync(file, JSON.stringify(run, null, 2) + "\n");
-' "${code_dir}/run/run.json"
+record_challenge_reentry "${code_dir}/run/run.json"
 node ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs --run "${code_dir}/run" --stage review \
     --policy "${code_dir}/policy.toml" --current-head 0101010101010101010101010101010101010101 --json \
     >"${scratch}/dfe-code-$$.out" 2>/dev/null || true
@@ -566,13 +597,7 @@ echo "== harmon-devkit#1001 integration cycle 2: --verification-only reads revie
 # the identical receipts.
 reentry_dir="$(mktemp -d)"
 cp -r "ai/schemas/fixtures/exit/single-round-clean-converge/." "${reentry_dir}/"
-node -e '
-  const fs = require("node:fs");
-  const file = process.argv[1];
-  const run = JSON.parse(fs.readFileSync(file, "utf8"));
-  run.receipts.push({ kind: "transition", stage: "challenge" });
-  fs.writeFileSync(file, JSON.stringify(run, null, 2) + "\n");
-' "${reentry_dir}/run/run.json"
+record_challenge_reentry "${reentry_dir}/run/run.json"
 node ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs --run "${reentry_dir}/run" --stage review \
     --policy "${reentry_dir}/policy.toml" --current-head 0101010101010101010101010101010101010101 \
     --verification-only --json \
@@ -662,13 +687,7 @@ echo "== harmon-devkit#1001 integration cycle 4 (P1): a retrospective review rea
 retro_dir="$(mktemp -d)"
 cp -r "ai/schemas/fixtures/exit/single-round-clean-converge/." "${retro_dir}/"
 rm -f "${retro_dir}/run/adjudications/review-r1.json"
-node -e '
-  const fs = require("node:fs");
-  const file = process.argv[1];
-  const run = JSON.parse(fs.readFileSync(file, "utf8"));
-  run.receipts.push({ kind: "transition", stage: "challenge" });
-  fs.writeFileSync(file, JSON.stringify(run, null, 2) + "\n");
-' "${retro_dir}/run/run.json"
+record_challenge_reentry "${retro_dir}/run/run.json"
 node ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs --run "${retro_dir}/run" --stage review \
     --policy "${retro_dir}/policy.toml" --current-head 0101010101010101010101010101010101010101 \
     --verification-only --json \
@@ -959,7 +978,8 @@ cp -r "${disagree_fixture}/." "${disagree_dir}/"
 node ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs --run "${disagree_dir}/run" --stage review \
     --policy "${disagree_dir}/policy.toml" --current-head 0101010101010101010101010101010101010101 \
     --heads "${disagree_dir}/heads.json" --add-finder review:copilot-cli --json \
-    >"${scratch}/dfe-disagree-$$.out" 2>"${scratch}/dfe-disagree-$$.err" && {
+    >"${scratch}/dfe-disagree-$$.out" 2>"${scratch}/dfe-disagree-$$.err" &&
+    {
         rm -rf "${disagree_dir}"
         fail "#810: persisted finder_selection + conflicting --add-finder should exit non-zero"
     }
@@ -979,7 +999,8 @@ echo "== harmon-devkit#1240: the issue's verify command counts both clean rounds
 moved_fixture="ai/schemas/fixtures/exit/fix-moved-head-p2-then-clean-converges"
 node ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs --run "${moved_fixture}/run" --stage challenge \
     --policy "${moved_fixture}/policy.toml" --current-head 0202020202020202020202020202020202020202 \
-    --verification-only --json >"${scratch}/dfe-moved.out" 2>"${scratch}/dfe-moved.err" || {
+    --verification-only --json >"${scratch}/dfe-moved.out" 2>"${scratch}/dfe-moved.err" ||
+    {
         cat "${scratch}/dfe-moved.out" "${scratch}/dfe-moved.err" >&2
         fail "#1240: --verification-only on the fix-moved-head fixture exited non-zero"
     }
@@ -1433,8 +1454,95 @@ for (const changed of [{head:head(8)}, {at:Date.parse(at(21))}]) {
 }
 await assert.rejects(()=>computeIntegrationExit([round(1,10,[entry]),round(3)],5,
   {...fixture(2),pushes:[pushes[0],{...pushes[1],at:Date.parse(at(19))}]}),(e)=>e.code==='remediation-head-unreviewed');
+// Retained clean terminal Codex review settlement (harmon-devkit#1928): counts
+// as spent history only — never counts toward clean_streak or breaks cap enforcement.
+function retainedTerminalFixture(cycle = 1) {
+  const runId = `rtr-${++serial}`;
+  const recordDir = join(process.env.SETTLEMENT_TMP, runId, 'dev-flow-v2', 'runs', runId);
+  mkdirSync(join(recordDir, 'rulings'), { recursive: true });
+  const run = { run_id: runId, pr: { number: 7, url: 'https://github.com/example/repo/pull/7' },
+    pr_bindings: [{ number: 7, url: 'https://github.com/example/repo/pull/7' }], receipts: [], interventions: [] };
+  let previous = null;
+  const retain = (authority) => {
+    authority.previous_authority_digest = previous;
+    const bytes = Buffer.from(JSON.stringify(authority));
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    writeFileSync(join(recordDir, 'rulings', digest), bytes);
+    run.interventions.push({ kind: 'other', at: authority.captured_at,
+      note: `integration-review-authority v1 ${authority.kind} sha256=${digest} [ruling dev-flow-v2/runs/${runId}/rulings/${digest} sha256=${digest}]` });
+    previous = digest;
+    return digest;
+  };
+  const h = head(cycle);
+  const resState = { repo: 'example/repo', pr: 7, run_id: runId, head: h, reservation_id: 'b'.repeat(32), reserved_at: at(16),
+    attempt: 1, charged_cycles: cycle, exempt_cycles: 0, phase: 'reserved', trigger_comment_id: null, timeout_min: 15,
+    finder: { slug: 'codex-cloud', trigger_mechanism: 'review-comment', trigger_body: '@codex review' } };
+  retain({ schema: 1, kind: 'reserve', captured_at: at(16), snapshot: resState });
+  const attState = { ...resState, phase: 'attached', trigger_comment_id: '200', first_trigger_comment_id: '200',
+    requested_at: at(17), last_reviewed_head: h, last_reviewed_verdict: 'clean', last_reviewed_base_sha: head(8) };
+  const attDigest = retain({ schema: 1, kind: 'attach', captured_at: at(18), snapshot: attState });
+  retain({ schema: 1, kind: 'settle', captured_at: at(20), parent_authority_digest: attDigest,
+    snapshot: { ...attState, phase: 'spent', settlement_kind: 'retained-terminal-review', settlement_head: head(9),
+      spent_reservations: [{ head: h, attempt: 1, reserved_at: at(16), trigger_comment_id: '200',
+        reservation_id: 'b'.repeat(32), run_id: runId, settled_at: at(19), reason: 'head moved via signed merge before receipt' }] } });
+  return { run, recordDir };
+}
+const rtrCapped1 = await computeIntegrationExit([], 1, retainedTerminalFixture(1));
+assert.equal(rtrCapped1.outcome, 'capped');
+assert.equal(rtrCapped1.action, 'escalate');
+assert.equal(rtrCapped1.rounds_counted, 0);
+assert.equal(rtrCapped1.clean_streak, 0);
+const rtrAfter1 = await computeIntegrationExit([round(2)], 4, retainedTerminalFixture(1));
+assert.equal(rtrAfter1.rounds_counted, 1);
+assert.equal(rtrAfter1.clean_streak, 1);
+assert.equal(rtrAfter1.cycles[0].cycle, 2);
+assert.equal(rtrAfter1.action, 'settle');
+const rtrMiddleBreak = await computeIntegrationExit([round(1, 10), round(3, 40)], 5, retainedTerminalFixture(2));
+assert.equal(rtrMiddleBreak.rounds_counted, 2);
+assert.equal(rtrMiddleBreak.clean_streak, 1);
+assert.equal(rtrMiddleBreak.outcome, 'continue');
+assert.equal(rtrMiddleBreak.action, 'settle');
+// Cycle 3 first times out, then completes on the same ordinal. The spent
+// second cycle still separates the two clean reviews.
+const rtrTimeout = { ...round(3, 30), round: 2 };
+rtrTimeout.pass.envelope.payload.codex_cycle.exit_code = 13;
+const rtrAfterTimeout = await computeIntegrationExit(
+  [round(1, 10), rtrTimeout, round(3, 40)], 5, retainedTerminalFixture(2));
+assert.equal(rtrAfterTimeout.rounds_counted, 2);
+assert.equal(rtrAfterTimeout.clean_streak, 1);
+assert.equal(rtrAfterTimeout.outcome, 'continue');
+assert.equal(rtrAfterTimeout.reason, 'last_cycle_clean');
+assert.equal(rtrAfterTimeout.action, 'settle');
+const rtrTrailingCap = await computeIntegrationExit([round(1, 10)], 2, retainedTerminalFixture(2));
+assert.equal(rtrTrailingCap.outcome, 'capped');
+assert.equal(rtrTrailingCap.action, 'escalate');
+assert.equal(rtrTrailingCap.clean_streak, 0);
+const rtrTrailingContinue = await computeIntegrationExit([round(1, 10)], 4, retainedTerminalFixture(2));
+assert.equal(rtrTrailingContinue.outcome, 'continue');
+assert.equal(rtrTrailingContinue.reason, 'no_completed_cycle');
+assert.equal(rtrTrailingContinue.action, 'dispatch');
+assert.equal(rtrTrailingContinue.clean_streak, 0);
+assert.equal(rtrTrailingContinue.next_round, 3);
 console.log('settlement gap, cap and remediation fixtures OK');
 JS
+
+echo "== a recovered remediation is revalidated on every exit read =="
+recovered="$exit_fixtures/integration-recovered-reentry-accepted"
+cp -R "$recovered/run" "$scratch/recovered"
+for change in \
+    '.interventions = []' \
+    '.interventions += .interventions' \
+    '.interventions[0].note |= sub("020202"; "030303")' \
+    '.interventions[0].note |= sub("integration-r1"; "integration-r2")' \
+    '.receipts[-1].file = "integration-r1-integrator"' \
+    '.stage_transitions[-1].remediation = {head:("02" * 20), findings:[]}'; do
+    jq "$change" "$recovered/run/run.json" >"$scratch/recovered/run.json"
+    rc=0
+    node ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs --stage integration --json \
+        --run "$scratch/recovered" --policy "$recovered/policy.toml" >"$scratch/recovery.json" || rc=$?
+    [ "$rc" -eq 2 ] && grep -Eq 'without a remediation record|invalid remediation recovery' "$scratch/recovery.json" ||
+        fail "exit reader did not reject recovery mutation $change (exit $rc)"
+done
 
 echo "== conformance fixture corpus (ai/schemas/fixtures/exit/) =="
 [ -d ai/schemas/fixtures/exit ] || fail "missing ai/schemas/fixtures/exit/"

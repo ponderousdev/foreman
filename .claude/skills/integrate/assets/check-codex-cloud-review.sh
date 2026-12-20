@@ -101,7 +101,7 @@ Usage:
   check-codex-cloud-review.sh trigger-timing --review-trigger after-ci|with-push|after-ci-first --remediation N
   check-codex-cloud-review.sh attach --state FILE --trigger-id N [--reservation-id ID]
   check-codex-cloud-review.sh attach --state FILE --requested-at ISO8601
-  check-codex-cloud-review.sh carry --state FILE --head SHA [--run-id ID] [--repo-dir DIR]
+  check-codex-cloud-review.sh carry --state FILE --head SHA [--run-id ID] [--record DIR] [--repo-dir DIR]
   check-codex-cloud-review.sh check --state FILE [--actor-id N] [--actor-login LOGIN] [--timeout-min N] [--now ISO8601]
                                    [--run-id ID] [--repo-dir DIR] [--read-only]
   check-codex-cloud-review.sh ci-split --state FILE --run-id ID
@@ -925,7 +925,8 @@ change_identity() {
         --full-index --unified=3 --ignore-submodules=none --submodule=short \
         -O/dev/null "${ci_base}...${ci_head}" |
         LC_ALL=C sed -E 's/^(@@ -[0-9]+(,[0-9]+)? \+[0-9]+(,[0-9]+)? @@).*$/\1/' |
-        git -C "$repo_dir" hash-object -t blob --stdin) || {
+        git -C "$repo_dir" hash-object -t blob --stdin) ||
+        {
             change_identity_error="cannot compute a change identity for ${ci_base}...${ci_head}"
             return 1
         }
@@ -2213,7 +2214,8 @@ classify_cycle_charge() {
           | (($prev_files - $head_files) + ($head_files - $prev_files)) as $patch_shift
           | (($changed - ($changed - $under_review)) + $patch_shift | unique)
           | join(", ")
-        ') || {
+        ') ||
+        {
             rm -rf "$classify_tmp"
             charge_class=charged
             charge_reason="cannot intersect the moved files with the reviewed patch; charging"
@@ -2407,7 +2409,8 @@ settle_ci_charge() {
         { [ -f "$scc_spend" ] || printf '{}' >"$scc_spend"; } &&
             jq --arg r "$run_id" --argjson c "$scc_charged" --argjson e "$scc_exempt" \
                 '.[$r] = {charged: $c, exempt: $e}' "$scc_spend" >"${scc_spend}.next" 2>/dev/null &&
-            mv "${scc_spend}.next" "$scc_spend" || {
+            mv "${scc_spend}.next" "$scc_spend" ||
+            {
                 rm -f "${scc_spend}.next"
                 die "cannot repair the run-spend sidecar $scc_spend to match the cycle state"
             }
@@ -2430,14 +2433,16 @@ settle_ci_charge() {
     scc_state_snapshot=$(cat "$state_file") ||
         die "cannot snapshot the cycle state to settle its charge"
     printf '%s\n' "$scc_next" >"${state_file}.ci-next" 2>/dev/null &&
-        chmod 600 "${state_file}.ci-next" && mv "${state_file}.ci-next" "$state_file" || {
+        chmod 600 "${state_file}.ci-next" && mv "${state_file}.ci-next" "$state_file" ||
+        {
             rm -f "${state_file}.ci-next"
             die "cannot write the settled charge; the cycle's charge is left as it was"
         }
     { [ -f "$scc_spend" ] || printf '{}' >"$scc_spend"; } &&
         jq --arg r "$run_id" --argjson c "$scc_charged" --argjson e "$scc_exempt" \
             '.[$r] = {charged: $c, exempt: $e}' "$scc_spend" >"${scc_spend}.next" 2>/dev/null &&
-        mv "${scc_spend}.next" "$scc_spend" || {
+        mv "${scc_spend}.next" "$scc_spend" ||
+        {
             rm -f "${scc_spend}.next"
             printf '%s\n' "$scc_state_snapshot" >"$state_file" 2>/dev/null || true
             die "cannot record the settled charge in $scc_spend; the cycle's charge is left as it was"
@@ -2460,6 +2465,23 @@ effective_order() {
     with-push) printf with-push ;;
     after-ci-first) if [ "$2" = 0 ]; then printf after-ci; else printf with-push; fi ;;
     esac
+}
+
+# Retry, carry and exemption classification must see the same spent history.
+# Discovery is only for settlement checks, never for granting cap extensions.
+settlement_record_dir() {
+    local lookup_run_id common
+    if [ -n "$record_dir" ]; then
+        printf '%s' "$record_dir"
+        return 0
+    fi
+    lookup_run_id=${run_id:-$(jq -r '.run_id // empty' "$state_file")}
+    if [[ "$lookup_run_id" =~ ^[A-Za-z0-9._-]+$ ]] && [ "$lookup_run_id" != "." ] && [ "$lookup_run_id" != ".." ]; then
+        common=$(git -C "${repo_dir:-.}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=
+        if [ -n "$common" ] && [ -f "$common/dev-flow-v2/runs/$lookup_run_id/run.json" ]; then
+            printf '%s' "$common/dev-flow-v2/runs/$lookup_run_id"
+        fi
+    fi
 }
 
 case "$command_name" in
@@ -2636,11 +2658,25 @@ reserve)
         # therefore not extend to it: an unresolved reservation stays blocked
         # whoever owns it, which is what the reserve-before-write contract
         # requires.
+        prior_receipt_mode=
         if [ "$foreign_run_state" = "0" ] && [ -n "$record_dir" ] && [ "$attempt" = 1 ] &&
             jq -e '.last_reviewed_head == .head and (.last_reviewed_verdict == "clean" or .last_reviewed_verdict == "findings")' "$state_file" >/dev/null; then
-            node "$SCRIPT_DIR/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" \
-                require-receipt "$record_dir" "$state_file" ||
+            prior_receipt_mode=$(node "$SCRIPT_DIR/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" \
+                require-receipt "$record_dir" "$state_file") ||
                 die "prior terminal review must be receipted before reserving another cycle"
+        fi
+        if [ "$foreign_run_state" = "0" ] && [ "$old_head" = "$head" ] && [ "$attempt" = 2 ]; then
+            retry_record_dir=$(settlement_record_dir)
+            if [ -n "$retry_record_dir" ]; then
+                reserve_elig_err=
+                if ! reserve_elig_err=$(node "$SCRIPT_DIR/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" \
+                    require-reserve-eligible "$retry_record_dir" "$state_file" 2>&1); then
+                    if [[ "$reserve_elig_err" == *integration-settled-review-no-carry:* ]]; then
+                        die "this review cycle was settled as spent history; reserve attempt 1 on the moved head"
+                    fi
+                    die "cannot verify settled review state against $retry_record_dir: $reserve_elig_err"
+                fi
+            fi
         fi
         if [ "$old_phase" = "reserved" ]; then
             die "an unresolved reservation must be reconciled before replacing its head"
@@ -2863,6 +2899,24 @@ reserve)
         if [ -n "$run_id" ] && [ "$(jq -r '.run_id // empty' "$state_file" 2>/dev/null)" != "$run_id" ]; then
             classify_prev_head=
             charge_reason="the persisted state belongs to a different run; charging"
+        fi
+        if [ "${prior_receipt_mode:-}" = "settled" ]; then
+            classify_prev_head=
+            charge_reason="prior terminal review was settled as spent history; charging"
+        elif [ -n "$classify_prev_head" ] && [ -z "$record_dir" ]; then
+            reserve_record_dir=$(settlement_record_dir)
+            if [ -n "$reserve_record_dir" ]; then
+                reserve_elig_err=
+                if ! reserve_elig_err=$(node "$SCRIPT_DIR/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" \
+                    require-reserve-eligible "$reserve_record_dir" "$state_file" 2>&1); then
+                    if [[ "$reserve_elig_err" == *integration-settled-review-no-carry:* ]]; then
+                        classify_prev_head=
+                        charge_reason="prior terminal review was settled as spent history; charging"
+                    else
+                        die "cannot verify settled review state against $reserve_record_dir: $reserve_elig_err"
+                    fi
+                fi
+            fi
         fi
         if [ -n "$classify_prev_head" ]; then
             classify_cycle_charge "$classify_prev_head" "$head" "$repo" "$pr"
@@ -3169,7 +3223,8 @@ reserve)
         [ -f "$spend_file" ] || printf '{}' >"$spend_file"
         jq --arg r "$run_id" --argjson c "$carried_charged" --argjson e "$carried_exempt" \
             '.[$r] = {charged: $c, exempt: $e}' "$spend_file" >"${spend_file}.next" 2>/dev/null &&
-            mv "${spend_file}.next" "$spend_file" || {
+            mv "${spend_file}.next" "$spend_file" ||
+            {
                 rm -f "${spend_file}.next"
                 restore_spend
                 die "cannot record this run's spend in $spend_file; the reservation stands but its spend is not durable — re-run the reservation"
@@ -3572,7 +3627,8 @@ attach)
         . "$SCRIPT_DIR/trusted-registry.sh"
         trigger_registry_dir=$(mktemp -d -t codex-trigger-registry-XXXXXX)
         resolve_trusted_registry "$state_repo" "$state_pr" \
-            "$trigger_registry_dir/registry.json" || {
+            "$trigger_registry_dir/registry.json" ||
+            {
                 rm -rf "$trigger_registry_dir"
                 die "cannot authenticate a pre-existing trigger against the trusted actor set"
             }
@@ -3584,7 +3640,8 @@ attach)
                   ($registry[0].trusted_orchestrator_actor_ids // []) as $trusted |
                   any($candidates[];
                     .id == $anchor and (.user.id as $id | $trusted | index($id) != null))
-                ' <<<"$prior_trigger_candidates" >/dev/null || {
+                ' <<<"$prior_trigger_candidates" >/dev/null ||
+                {
                     rm -rf "$trigger_registry_dir"
                     die "check-suite boundary unavailable and persisted same-head trigger is not a live trusted review request"
                 }
@@ -3592,7 +3649,8 @@ attach)
 
         if [ "$requested_at" \< "$state_reserved" ]; then
             trigger_author_id=$(printf '%s' "$comment" |
-                jq -er '.user.id | select(type == "number" and . > 0)') || {
+                jq -er '.user.id | select(type == "number" and . > 0)') ||
+                {
                     rm -rf "$trigger_registry_dir"
                     die "pre-existing trigger has no usable author identity"
                 }
@@ -3791,6 +3849,22 @@ carry)
     if [ "$carry_cycle_head" = "$head" ]; then
         emit not-carried "this head IS the head the clean verdict named; no carry is needed or possible"
         exit 17
+    fi
+
+    # A retained terminal review settled as spent history never authorizes a
+    # carry, even when the diff on the moved head is byte-identical. Require a
+    # fresh cycle on the moved head instead.
+    carry_record_dir=$(settlement_record_dir)
+    if [ -n "$carry_record_dir" ]; then
+        carry_elig_err=
+        if ! carry_elig_err=$(node "$SCRIPT_DIR/../../dev-flow-support/assets/lib/integrator-review-authority.mjs" \
+            require-carry-eligible "$carry_record_dir" "$state_file" 2>&1); then
+            if [[ "$carry_elig_err" == *integration-settled-review-no-carry:* ]]; then
+                emit not-carried "the cycle for $carry_cycle_head was settled as spent history and cannot be carried to another head; reserve a fresh cycle"
+                exit 17
+            fi
+            die "cannot verify carry eligibility against $carry_record_dir: $carry_elig_err"
+        fi
     fi
 
     carry_previous_attests=$(jq -r '.carry.attests_head // empty' "$state_file")
@@ -4351,7 +4425,8 @@ check)
         --argjson id "$actor_id" \
         --arg login "$actor_login" '
           (.id == $id) and (.login == $login) and (.type == "Bot")
-        ' >/dev/null || {
+        ' >/dev/null ||
+        {
             emit indeterminate "configured finder login does not resolve to the pinned Bot actor ID"
             exit 2
         }
@@ -4372,7 +4447,8 @@ check)
               (.id == $id) and (.created_at == $created) and
               ((.body // "") | gsub("^[[:space:]]+|[[:space:]]+$"; "") == $expected) and
               ((.issue_url // "") | endswith($suffix))
-            ' >/dev/null || {
+            ' >/dev/null ||
+            {
                 emit indeterminate "exact trigger metadata changed or is malformed"
                 exit 2
             }
@@ -4435,7 +4511,8 @@ check)
               all(.[];
                 ((.user.login? == $login) | not) or (.user.id? == $id)
               )
-            ' "$workdir/$evidence.json" >/dev/null || {
+            ' "$workdir/$evidence.json" >/dev/null ||
+            {
                 emit indeterminate "finder-looking activity has an unexpected immutable actor identity"
                 exit 2
             }
@@ -4517,7 +4594,8 @@ check)
                       "i"
                     ).string] | first) // ""))] | join(",")
               end
-            ' "$workdir/comments.json") || {
+            ' "$workdir/comments.json") ||
+            {
                 emit indeterminate "conversation comments could not be scanned for a usage-limit reply"
                 exit 2
             }
@@ -4554,7 +4632,8 @@ check)
             --arg pending "$finder_pending_reaction" '
               if any(.[]; .user.id? == $id and .content? == $pending)
               then "1" else "0" end
-            ' "$workdir/reactions.json") || {
+            ' "$workdir/reactions.json") ||
+            {
                 emit indeterminate "exact-trigger reactions could not be scanned for the pending signal"
                 exit 2
             }
@@ -4747,12 +4826,14 @@ check)
             transient_read_failure "cannot fetch the pull request author identity"
         }
         pr_author_id=$(printf '%s' "$pr_payload" |
-            jq -er 'select(.user.id | type == "number") | .user.id') || {
+            jq -er 'select(.user.id | type == "number") | .user.id') ||
+            {
                 emit indeterminate "pull request payload carries no usable author identity"
                 exit 2
             }
         pr_head=$(printf '%s' "$pr_payload" |
-            jq -er 'select(.head.sha | type == "string") | .head.sha') || {
+            jq -er 'select(.head.sha | type == "string") | .head.sha') ||
+            {
                 emit indeterminate "pull request payload carries no usable head commit"
                 exit 2
             }
@@ -4896,22 +4977,26 @@ check)
               }
             ' "$workdir/inline.json")
         inline_unadjudicated=$(printf '%s' "$inline_partition" |
-            jq -er '.unadjudicated | select(type == "number")') || {
+            jq -er '.unadjudicated | select(type == "number")') ||
+            {
                 emit indeterminate "current-head inline findings could not be partitioned"
                 exit 2
             }
         settled_reviews=$(printf '%s' "$inline_partition" |
-            jq -ce '.settled | select(type == "array")') || {
+            jq -ce '.settled | select(type == "array")') ||
+            {
                 emit indeterminate "current-head inline findings could not be partitioned"
                 exit 2
             }
         unattributed_findings=$(printf '%s' "$inline_partition" |
-            jq -er '.unattributed | select(type == "number")') || {
+            jq -er '.unattributed | select(type == "number")') ||
+            {
                 emit indeterminate "current-head inline findings could not be partitioned"
                 exit 2
             }
         attributed_reviews=$(printf '%s' "$inline_partition" |
-            jq -ce '.attributed | select(type == "array")') || {
+            jq -ce '.attributed | select(type == "array")') ||
+            {
                 emit indeterminate "current-head inline findings could not be partitioned"
                 exit 2
             }
@@ -4933,7 +5018,8 @@ check)
                     ' "$workdir/reviews.json")
             fi
             inline_unanswered_extra=$(printf '%s' "$inline_partition" |
-                jq -c '{unanswered: (.unanswered // [])}') || {
+                jq -c '{unanswered: (.unanswered // [])}') ||
+                {
                     emit indeterminate "unanswered current-head inline threads could not be enumerated"
                     exit 2
                 }
@@ -5238,7 +5324,8 @@ check)
                   select($urls == [$want]) |
                   {id, touched: $touched}] |
                   sort_by(.touched, .id) | last | (.id // "") | tostring
-                ' "$workdir/comments.json") || {
+                ' "$workdir/comments.json") ||
+                {
                     emit indeterminate "conversation comments could not be scanned for the finder's summary comment"
                     exit 2
                 }
@@ -5304,7 +5391,8 @@ check)
             ) |
             select((.id? | is_positive_integer) | not)
           ] | length
-        ' "$workdir/comments.json") || {
+        ' "$workdir/comments.json") ||
+        {
             emit indeterminate "current-head conversation comments could not be scanned for malformed ids"
             exit 2
         }
@@ -5473,7 +5561,8 @@ check)
               select(.id? | is_positive_integer) |
               select(.id > $first_trigger) | .id] | sort)
           }
-        ' "$workdir/comments.json") || {
+        ' "$workdir/comments.json") ||
+        {
             emit indeterminate "conversation comments could not be scanned for unbound badged findings"
             exit 2
         }
@@ -5511,12 +5600,14 @@ check)
         exit 2
     }
     unbound_unusable_ids=$(printf '%s' "$unbound_badged_scan" |
-        jq -c '{unbound_unusable: .unusable}') || {
+        jq -c '{unbound_unusable: .unusable}') ||
+        {
             emit indeterminate "unbound badged findings could not be checked for usable ids"
             exit 2
         }
     unbound_unusable=$(printf '%s' "$unbound_badged_scan" |
-        jq -er '.unusable | length') || {
+        jq -er '.unusable | length') ||
+        {
             emit indeterminate "unbound badged findings could not be counted"
             exit 2
         }
@@ -5534,7 +5625,8 @@ check)
         exit 2
     }
     unbound_badged_count=$(printf '%s' "$unbound_badged_ids" |
-        jq -er 'length') || {
+        jq -er 'length') ||
+        {
             emit indeterminate "unbound badged findings could not be counted"
             exit 2
         }
@@ -6096,7 +6188,8 @@ check)
               (($attributed | length) > 0) and
               all($attributed[]; . as $review | $settled | index($review)) and
               all($settled[]; . as $review | $fetched | index($review))
-            ' >/dev/null || {
+            ' >/dev/null ||
+            {
                 emit indeterminate "current-head findings are adjudicated but their review attribution is incomplete across the comment and review endpoints"
                 exit 2
             }
@@ -6210,7 +6303,8 @@ check)
                     ' "$workdir/reviews.json")
             fi
             if [ -z "$disposed_surface" ] ||
-                [ "$disposed_comment_time" \> "$disposed_review_time" ] || {
+                [ "$disposed_comment_time" \> "$disposed_review_time" ] ||
+                {
                     [ "$disposed_comment_time" = "$disposed_review_time" ] &&
                         [ "$disposed_comment_latest" -gt "$disposed_review_latest" ]
                 }; then

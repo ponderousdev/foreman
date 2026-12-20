@@ -11,6 +11,8 @@ Usage: file-review-finding.sh --repo OWNER/REPO --repo-root PATH
   --adjudicated-priority P0|P1|P2|P3 --impact V --risk V --complexity V
   [--work-type-label LABEL | --issue-type TYPE] [--label LABEL]...
   [--inapplicable AXIS]... [--milestone MILESTONE]
+P3: as above with --adjudicated-priority P3 --file PATH [--polish-threshold N],
+  and without --body-file.
 
 Supply complete agent-authored classification, including ai-generated and all
 required label axes. The metadata checker validates owner type and vocabulary.
@@ -20,6 +22,20 @@ Priority (AI) is the lowercase adjudicated priority; unbadged + P3 is refused.
 Requires workflow authorization and TRIAGE_EXECUTE=1; never sets that approval.
 Stdout: created issue number, including on a post-create failure. Non-zero means
 unfinished filing: retain that number and resolve the blocker, never recreate.
+
+An adjudicated P3 is not filed on its own. Its line "- [ ] [CI] `PATH` — TITLE
+(from SOURCE)" goes to the lowest-numbered open collector for its area:* label: the
+issue labelled umbrella and that area whose title starts "(P3): " and whose
+rendered Provenance holds "Collector scope: <area label>"; fenced text never
+counts. P3 requires the task work type and refuses --label human. A line
+already there, ticked or not, is not appended again; the append is preflighted
+and its exact edit receipt verified. A collector still labelled needs-triage is
+a blocker. New collectors carry umbrella and needs-triage through verification.
+Concurrent creators keep their original lines on open collectors. Extras get
+a pointer to the earliest collector and are reported for a human merge.
+Stdout names the collector holding this finding, including after creation.
+When its open lines number more than N (default 10), stderr reports that a
+polish issue is due and names every open line.
 HELP
 }
 
@@ -29,10 +45,11 @@ die() {
 }
 
 asset_dir="$(cd "$(dirname "$0")" && pwd -P)"
+. "$asset_dir/github-remote.sh"
 triage="$asset_dir/../../triage/assets/triage-apply.sh"
 repo="" root="" owner_type="" title="" body="" source_pr="" reviewer=""
 reviewer_priority="" adjudicated_priority="" impact="" risk="" complexity=""
-work_type="" issue_type="" milestone=""
+work_type="" issue_type="" milestone="" file="" threshold=""
 labels=() inapplicable=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -42,7 +59,8 @@ while [ "$#" -gt 0 ]; do
         ;;
     --repo | --repo-root | --owner-type | --title | --body-file | --source-pr | --reviewer | \
         --reviewer-priority | --adjudicated-priority | --impact | --risk | --complexity | \
-        --work-type-label | --issue-type | --label | --inapplicable | --milestone)
+        --work-type-label | --issue-type | --label | --inapplicable | --milestone | --file | \
+        --polish-threshold)
         [ "$#" -ge 2 ] && [ -n "$2" ] || die "missing value for $1"
         case "$1" in
         --repo) repo="$2" ;;
@@ -62,6 +80,8 @@ while [ "$#" -gt 0 ]; do
         --label) labels+=("$2") ;;
         --inapplicable) inapplicable+=("$2") ;;
         --milestone) milestone="$2" ;;
+        --file) file="$2" ;;
+        --polish-threshold) threshold="$2" ;;
         esac
         shift 2
         ;;
@@ -69,7 +89,15 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "expected --repo OWNER/REPO"
-[ -d "$root" ] && [ -f "$body" ] || die "readable --repo-root and --body-file required"
+# An adjudicated P3 is collected, not filed: one line on its area's collector.
+collect=0
+[ "$adjudicated_priority" != P3 ] || collect=1
+if [ "$collect" = 1 ]; then
+    [ -d "$root" ] && [ -z "$body" ] || die "a P3 finding takes --repo-root and --file, not --body-file"
+else
+    [ -d "$root" ] && [ -f "$body" ] || die "readable --repo-root and --body-file required"
+    [ -z "$file$threshold" ] || die "--file and --polish-threshold apply only to an adjudicated P3"
+fi
 root="$(git -C "$root" rev-parse --show-toplevel 2>/dev/null)" ||
     die "--repo-root must be inside a Git checkout"
 [ -n "$title" ] && [ -n "$source_pr" ] && [ -n "$reviewer" ] &&
@@ -88,6 +116,38 @@ esac
 if [ "$reviewer_priority" = unbadged ] && [ "$priority_ai" = p3 ]; then
     die "an unbadged finding is adjudicated at least P2; unbadged + P3 is invalid"
 fi
+if [ "$collect" = 1 ]; then
+    case "$file" in
+    '' | *$'\r'* | *$'\n'* | *'`'*) die "a P3 finding requires a one-line --file without backticks" ;;
+    esac
+    threshold="${threshold:-10}"
+    [[ "$threshold" =~ ^[1-9][0-9]*$ ]] || die "--polish-threshold must be a positive integer"
+    # --repo is OWNER/REPO and the remote binding is to github.com, so every
+    # collector read and write must go to github.com as well.
+    [ "${GH_HOST:-github.com}" = github.com ] ||
+        die "P3 collection supports github.com only; GH_HOST is $GH_HOST"
+    # Pin it, so no gh call or child helper falls back to another configured host.
+    export GH_HOST=github.com
+    # The collector is agent work of the task type, never a human item.
+    work_type="$(printf '%s' "$work_type" | tr '[:upper:]' '[:lower:]')"
+    case "$owner_type:$work_type:$issue_type" in
+    personal:task: | organization::Task) ;;
+    *) die "a P3 collector requires the task work type (--work-type-label task or --issue-type Task)" ;;
+    esac
+    area=""
+    for i in "${!labels[@]}"; do
+        label="$(printf '%s' "${labels[$i]}" | tr '[:upper:]' '[:lower:]')"
+        labels[$i]="$label"
+        case "$label" in
+        human) die "a P3 collector is agent work; --label human is refused" ;;
+        area:*)
+            [ -z "$area" ] || die "a P3 finding needs exactly one area:* label"
+            area="$label"
+            ;;
+        esac
+    done
+    [ -n "$area" ] || die "a P3 finding needs exactly one area:* label"
+fi
 case "$owner_type" in
 personal)
     [ -n "$work_type" ] && [ -z "$issue_type" ] || die "personal filing requires only --work-type-label"
@@ -102,52 +162,280 @@ esac
 
 # Resolve input before changing directory; receipts and classification both use
 # the validated target checkout. No command string is ever evaluated.
-body="$(cd "$(dirname "$body")" && pwd -P)/$(basename "$body")"
+[ "$collect" = 1 ] || body="$(cd "$(dirname "$body")" && pwd -P)/$(basename "$body")"
 cd "$root"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/file-review-finding.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
-cat "$body" >"$tmp/body.md"
-# Use the metadata checker's shared structure pass: fenced examples are blanked
-# and the same bounded Markdown authoring profile governs both readers.
-bash "$asset_dir/parse-issue-markdown.sh" --structure "$tmp/body.md" >"$tmp/structure"
-{
-    if ! awk '
-      match($0, /^ ? ? ?##[[:space:]]+/) {
-        text = substr($0, RSTART + RLENGTH)
-        sub(/[[:space:]]+#+[[:space:]]*$/, "", text)
-        sub(/[[:space:]]+$/, "", text)
-        if (tolower(text) == "provenance") found = 1
-      }
-      END { exit !found }
-    ' "$tmp/structure"; then
-        printf '\n\n## Provenance\n'
-    fi
-    printf '\nSource PR: %s\nReviewer: %s\nReviewer badge: %s\n' \
-        "$source_pr" "$reviewer" "$reviewer_priority"
-    if [ "$reviewer_priority" != "$adjudicated_priority" ]; then
-        printf 'Adjudicated badge: %s\n' "$adjudicated_priority"
-    fi
-    printf 'Priority (AI): %s\n' "$priority_ai"
-} >>"$tmp/body.md"
 
-metadata=(--repo "$repo" --repo-root . --owner-type "$owner_type"
-    --title "$title" --body-file "$tmp/body.md" --agent-authored)
-if [ "$owner_type" = personal ]; then
-    metadata+=(--work-type-label "$work_type")
+# Full metadata preflight for a draft title and body; every create and the
+# collector's body edit run it, then verify their exact argv's receipt.
+preflight() {
+    local metadata=(--repo "$repo" --repo-root . --owner-type "$owner_type"
+        --title "$1" --body-file "$2" --agent-authored)
+    if [ "$owner_type" = personal ]; then
+        metadata+=(--work-type-label "$work_type")
+    else
+        metadata+=(--issue-type "$issue_type" --impact "$impact" --risk "$risk" --complexity "$complexity")
+    fi
+    for label in "${labels[@]+"${labels[@]}"}"; do
+        # --work-type-label already supplies this label to the checker.
+        if [ "$owner_type" = personal ] && [ "$label" = "$work_type" ]; then continue; fi
+        metadata+=(--label "$label")
+    done
+    for axis in "${inapplicable[@]+"${inapplicable[@]}"}"; do metadata+=(--inapplicable "$axis"); done
+    "$asset_dir/check-issue-metadata.sh" "${metadata[@]}" >&2
+}
+
+# P3 collector. Reads go through the shared structure pass, so fenced example
+# text is never a scope line, a heading or a criterion. A line's key is the
+# text after its checkbox: a ticked copy counts as already collected, with or
+# without the " — fixed in #N" that tick-p3-line.sh appends.
+bind_repo() {
+    local name remote_repo want
+    want="$(printf 'github.com/%s' "$repo" | tr '[:upper:]' '[:lower:]')"
+    for name in $(git remote); do
+        remote_repo="$(normalize_github_remote "$(git remote get-url "$name" 2>/dev/null)" || true)"
+        [ "$remote_repo" != "$want" ] || return 0
+    done
+    die "--repo-root has no GitHub remote matching --repo $repo"
+}
+# Prints "<acceptance start> <last nonblank line in it> <section end> <scope 0|1>".
+analyze() {
+    bash "$asset_dir/parse-issue-markdown.sh" --structure "$1" >"$1.structure" ||
+        die "collector body is outside the issue authoring profile: $1"
+    SCOPE="$scope" awk '
+      match($0, /^ ? ? ?##[[:space:]]+/) {
+        section = substr($0, RSTART + RLENGTH)
+        sub(/[[:space:]]+#+[[:space:]]*$/, "", section)
+        sub(/[[:space:]]+$/, "", section)
+        section = tolower(section)
+        if (section == "acceptance criteria") { if (!start) start = NR }
+        else if (start && !end) end = NR
+        next
+      }
+      section == "acceptance criteria" && !end && /[^[:space:]]/ { last = NR }
+      section == "provenance" && tolower($0) == tolower(ENVIRON["SCOPE"]) { scope = 1 }
+      END { printf "%d %d %d %d\n", start, last, end ? end : NR + 1, scope }
+    ' "$1.structure"
+}
+# Rendered task items inside Acceptance criteria; --criteria lists open ones.
+section_items() {
+    bash "$asset_dir/parse-issue-markdown.sh" "$1" "$tmp/collector.md" |
+        awk -F: -v start="$start" -v end="$end" '$1 > start && $1 < end { sub(/^[0-9]+:/, ""); print }'
+}
+read_collector() {
+    local mode="${1:-ready}"
+    gh issue view "$collector" --repo "$repo" --json state,title,labels,body >"$tmp/view.json" ||
+        die "could not read collector $repo#$collector"
+    jq -e --arg area "$area" '.state == "OPEN" and (.title | startswith("(P3): ")) and
+        ([.labels[].name | ascii_downcase] | index("umbrella") != null and
+         index($area) != null and index("human") == null)' "$tmp/view.json" >/dev/null ||
+        die "$repo#$collector is not an open agent $area P3 collector"
+    collector_pending=0
+    if jq -e 'any(.labels[]; (.name | ascii_downcase) == "needs-triage")' "$tmp/view.json" >/dev/null; then
+        collector_pending=1
+        [ "$mode" != ready ] || die "collector $repo#$collector still carries needs-triage; finish its classification first"
+    else
+        [ "$mode" != pending ] || die "collector $repo#$collector lost needs-triage before verification"
+    fi
+    if [ "$owner_type" = personal ]; then
+        jq -e --rawfile types "$tmp/work-types" '
+            ($types | ascii_downcase | split("\n")) as $known |
+            [.labels[].name | ascii_downcase | select(. as $l | $known | index($l))] == ["task"]
+        ' "$tmp/view.json" >/dev/null || die "collector $repo#$collector must have the task work type"
+    else
+        "$triage" native-type --repo "$repo" --issue "$collector" |
+            jq -e '.state == "set" and .name == "Task"' >/dev/null ||
+            die "collector $repo#$collector must have native Type Task"
+    fi
+    jq -r '.body // ""' "$tmp/view.json" | tr -d '\r' >"$tmp/collector.md" ||
+        die "could not read collector $repo#$collector"
+    collector_title="$(jq -r .title "$tmp/view.json")"
+    analyze "$tmp/collector.md" >"$tmp/bounds"
+    read -r start last end scope_found <"$tmp/bounds"
+    [ "$start" -gt 0 ] && [ "$scope_found" = 1 ] ||
+        die "collector $repo#$collector lacks a rendered Acceptance criteria section or scope line"
+    section_items --tasks >"$tmp/tasks" || die "could not read collector $repo#$collector criteria"
+    section_items --criteria >"$tmp/open" || die "could not read collector $repo#$collector criteria"
+}
+count_key() {
+    KEY="$key" awk 'sub(/^ *([-*+]|[0-9]+[.)]) \[[ xX]\] /, "") { sub(/ — fixed in #[0-9]+$/, ""); if ($0 == ENVIRON["KEY"]) n++ }
+        END { print n + 0 }' "$tmp/tasks"
+}
+report_polish() {
+    open_count="$(wc -l <"$tmp/open" | tr -d ' ')"
+    [ "$open_count" -gt "$threshold" ] || return 0
+    echo "file-review-finding: polish issue due for $repo#$collector: $open_count open lines exceed threshold $threshold" >&2
+    while IFS= read -r open_line; do
+        printf 'file-review-finding: polish line: %s\n' "$open_line" >&2
+    done <"$tmp/open"
+}
+# Use the paginated open connection alone. Label search can return closed issues.
+discover() {
+    local candidates candidate
+    gh api graphql --paginate --slurp -f owner="${repo%%/*}" -f repo="${repo#*/}" \
+        -f query='query($owner:String!, $repo:String!, $endCursor:String) {
+          repository(owner:$owner, name:$repo) {
+            issues(first:100, after:$endCursor, states:OPEN, labels:["umbrella"]) {
+              pageInfo { hasNextPage endCursor }
+              nodes { number title body labels(first:100) { nodes { name } pageInfo { hasNextPage } } }
+            }
+          }
+        }' >"$tmp/pages.json" || die "could not query $area collectors"
+    jq -e 'map(.data.repository.issues) |
+        if length > 0 and all(.[]; (.nodes | type == "array") and
+            all(.nodes[]; (.number | type == "number" and . > 0 and . == floor) and (.title | type == "string") and (.body | type == "string")))
+            and .[-1].pageInfo.hasNextPage == false
+        then [.[].nodes[] | select(.title | startswith("(P3): ")) |
+            if .labels.pageInfo.hasNextPage == false then .labels = .labels.nodes
+            else error("incomplete collector labels") end] | unique_by(.number)
+        else error("incomplete issue connection") end' "$tmp/pages.json" >"$tmp/direct.json" ||
+        die "could not read $area collectors"
+    matches=""
+    candidates="$(jq -r --arg area "$area" '.[] | select(any(.labels[]; (.name | ascii_downcase) == $area)) |
+        .number' "$tmp/direct.json")" || die "could not read $area collectors"
+    while IFS= read -r candidate; do
+        [ -n "$candidate" ] || continue
+        jq -r --argjson n "$candidate" '.[] | select(.number == $n) | .body // ""' "$tmp/direct.json" |
+            tr -d '\r' >"$tmp/candidate.md"
+        analyze "$tmp/candidate.md" >"$tmp/bounds"
+        read -r _ _ _ scope_found <"$tmp/bounds"
+        [ "$scope_found" = 0 ] || matches="${matches:+$matches }$candidate"
+    done <<<"$candidates"
+}
+# unique_by(.number) orders matches numerically. Keep every creator's original
+# line in place, even if the earliest collector is still being classified.
+report_extras() {
+    local winner="${matches%% *}" collector pointer present
+    pointer="Please merge the findings here into $repo#$winner manually. New findings go there."
+    for collector in $matches; do
+        [ "$collector" != "$winner" ] || continue
+        echo "file-review-finding: human merge needed for $repo#$collector into $repo#$winner" >&2
+        read_collector either
+        present="$(gh api --paginate --slurp "repos/$repo/issues/$collector/comments" |
+            jq -r --arg pointer "$pointer" 'any(.[][]; .body == $pointer)')" ||
+            die "could not read comments on $repo#$collector"
+        if [ "$present" = false ]; then
+            gh issue comment "$collector" --repo "$repo" --body "$pointer" >&2 </dev/null ||
+                die "could not point $repo#$collector to $repo#$winner"
+        elif [ "$present" != true ]; then
+            die "could not verify comments on $repo#$collector"
+        fi
+    done
+}
+append_finding() {
+    local appended tries edit winner="${matches%% *}"
+    # Search retained extras first so a miss leaves the winner loaded for append.
+    local search="${matches#"$winner"} $winner"
+    for collector in $search; do
+        read_collector either
+        if [ "$(count_key)" -gt 0 ]; then
+            if [ "$collector_pending" = 1 ]; then
+                printf '%s\n' "$collector"
+                die "already collected in #$collector but it still carries needs-triage; finish its classification first"
+            fi
+            echo "file-review-finding: already collected in $repo#$collector" >&2
+            return 0
+        fi
+    done
+    [ "$collector_pending" = 0 ] || die "collector $repo#$collector still carries needs-triage; finish its classification first"
+    appended=0 tries=0
+    # Append after the section's last rendered line. An issue-body edit is
+    # last-write-wins: re-reading right before the edit narrows the race
+    # (it cannot close it), and the edit is re-read and must hold it once.
+    while [ "$(count_key)" = 0 ]; do
+        LINE="$line" awk -v at="$([ "$last" -gt 0 ] && echo "$last" || echo "$start")" \
+            '{ print } NR == at { print ENVIRON["LINE"] }' "$tmp/collector.md" >"$tmp/next.md"
+        preflight "$collector_title" "$tmp/next.md"
+        edit=(gh issue edit "$collector" --repo "$repo" --body-file "$tmp/next.md")
+        "$asset_dir/verify-issue-receipt.sh" --repo-root . -- "${edit[@]}" >&2
+        cp "$tmp/collector.md" "$tmp/first.md"
+        read_collector
+        if cmp -s "$tmp/first.md" "$tmp/collector.md"; then
+            "${edit[@]}" >&2 </dev/null ||
+                die "collector $repo#$collector append failed; re-read it before retrying"
+            read_collector
+            [ "$(count_key)" = 1 ] ||
+                die "collector $repo#$collector append unverified; re-read it before retrying"
+            appended=1
+            break
+        fi
+        tries=$((tries + 1))
+        [ "$tries" -lt 3 ] ||
+            die "collector $repo#$collector changed before each of $tries edits; re-run later"
+    done
+    [ "$appended" = 1 ] || echo "file-review-finding: already collected in $repo#$collector" >&2
+}
+if [ "$collect" = 1 ]; then
+    bind_repo
+    line="- [ ] [CI] \`$file\` — $title (from $source_pr)"
+    key="${line#- \[ \] }"
+    scope="Collector scope: $area"
+    labels+=(umbrella)
+    if [ "$owner_type" = personal ]; then
+        "$triage" work-types --repo "$repo" >"$tmp/work-types" || die "could not read work types"
+    fi
+    discover
+    if [ -n "$matches" ]; then
+        append_finding
+        printf '%s\n' "$collector"
+        report_polish
+        report_extras
+        printf 'file-review-finding: verified P3 finding on %s#%s\n' "$repo" "$collector" >&2
+        exit 0
+    fi
+    # No open collector: file one through the ordinary pipeline below.
+    title="(P3): Polish open findings in ${area#area:}"
+    {
+        printf '## Problem\n\nOpen P3 review findings for %s, one line each with its file and source\n' \
+            "\`$area\`"
+        printf 'pull request. Fix a line in passing when touching its file; when the open\n'
+        printf 'lines pass the polish threshold, they become one polish issue.\n\n'
+        printf '## Acceptance criteria\n\n%s\n\n' "$line"
+        printf '%s\n' '## Verify' '' \
+            'Recheck a line with its own fields: the commits since its source that touch' \
+            'its file, then the cited line (or a search for a distinctive source token' \
+            'when no line is cited). If that output does not show the finding, recheck the' \
+            'code at the cited location (the line may have moved, and a finding'"'"'s text is a' \
+            'description, not source text); prune a line only once the defect is confirmed' \
+            'gone. Pruning stays a groom decision, never the result of one lookup. A changed' \
+            'file alone only prompts this recheck.' '' '```sh' \
+            "git log --oneline <source-PR-head>..HEAD -- <file>  # branch source: <branch>..HEAD" \
+            "sed -n '<line>p' <file>  # no line cited: git grep -n -e '<distinctive source token>' -- <file>" \
+            '```' ''
+        printf '## Provenance\n\n%s\nPriority (AI): %s\n' "$scope" "$priority_ai"
+    } >"$tmp/body.md"
 else
-    metadata+=(--issue-type "$issue_type" --impact "$impact" --risk "$risk" --complexity "$complexity")
+    cat "$body" >"$tmp/body.md"
+    # Use the metadata checker's shared structure pass: fenced examples are blanked
+    # and the same bounded Markdown authoring profile governs both readers.
+    bash "$asset_dir/parse-issue-markdown.sh" --structure "$tmp/body.md" >"$tmp/structure"
+    {
+        if ! awk '
+          match($0, /^ ? ? ?##[[:space:]]+/) {
+            text = substr($0, RSTART + RLENGTH)
+            sub(/[[:space:]]+#+[[:space:]]*$/, "", text)
+            sub(/[[:space:]]+$/, "", text)
+            if (tolower(text) == "provenance") found = 1
+          }
+          END { exit !found }
+        ' "$tmp/structure"; then
+            printf '\n\n## Provenance\n'
+        fi
+        printf '\nSource PR: %s\nReviewer: %s\nReviewer badge: %s\n' \
+            "$source_pr" "$reviewer" "$reviewer_priority"
+        if [ "$reviewer_priority" != "$adjudicated_priority" ]; then
+            printf 'Adjudicated badge: %s\n' "$adjudicated_priority"
+        fi
+        printf 'Priority (AI): %s\n' "$priority_ai"
+    } >>"$tmp/body.md"
 fi
-for label in "${labels[@]+"${labels[@]}"}"; do
-    # --work-type-label already supplies this label to the checker.
-    if [ "$owner_type" = personal ] && [ "$label" = "$work_type" ]; then continue; fi
-    metadata+=(--label "$label")
-done
-for axis in "${inapplicable[@]+"${inapplicable[@]}"}"; do metadata+=(--inapplicable "$axis"); done
-"$asset_dir/check-issue-metadata.sh" "${metadata[@]}" >&2
+
+preflight "$title" "$tmp/body.md"
 
 create=(gh issue create --repo "$repo" --title "$title" --body-file "$tmp/body.md")
 for label in "${labels[@]+"${labels[@]}"}"; do create+=(--label "$label"); done
-[ "${#inapplicable[@]}" -eq 0 ] || create+=(--label needs-triage)
+if [ "$collect" = 1 ] || [ "${#inapplicable[@]}" -gt 0 ]; then create+=(--label needs-triage); fi
 [ -z "$issue_type" ] || create+=(--type "$issue_type")
 [ -z "$milestone" ] || create+=(--milestone "$milestone")
 "$asset_dir/verify-issue-receipt.sh" --repo-root . -- "${create[@]}" >&2
@@ -155,6 +443,11 @@ issue_url="$("${create[@]}" </dev/null)" || exit $?
 issue="${issue_url##*/}"
 [[ "$issue" =~ ^[1-9][0-9]*$ ]] || die "create returned no issue number; inspect GitHub before retrying: $issue_url"
 printf '%s\n' "$issue"
+if [ "$collect" = 1 ]; then
+    [ "$(printf '%s' "$issue_url" | tr '[:upper:]' '[:lower:]')" = \
+        "$(printf 'https://github.com/%s/issues/%s' "$repo" "$issue" | tr '[:upper:]' '[:lower:]')" ] ||
+        die "unexpected collector URL; inspect GitHub before retrying: $issue_url"
+fi
 
 incomplete() {
     gh issue edit "$issue" --repo "$repo" --add-label needs-triage >&2 ||
@@ -162,13 +455,25 @@ incomplete() {
     echo "file-review-finding: incomplete filing $repo#$issue: $*; do not recreate" >&2
     exit 1
 }
-"$triage" label --repo "$repo" --issue "$issue" --impact "$impact" \
+triage_options=()
+if [ "$collect" = 1 ]; then
+    collector="$issue"
+    read_collector pending
+    [ "$(count_key)" = 1 ] || die "collector $repo#$issue missing its initial finding"
+    triage_options+=(--defer-triage-removal)
+fi
+"$triage" label --repo "$repo" --issue "$issue" "${triage_options[@]+"${triage_options[@]}"}" --impact "$impact" \
     --risk "$risk" --complexity "$complexity" --priority-ai "$priority_ai" --execute >&2 ||
     incomplete "classification/Priority (AI) application failed"
 
 # Independently read back the stored classification; a successful writer exit
 # alone is not evidence that the new issue is complete.
 stored="$(gh issue view "$issue" --repo "$repo" --json labels)" || incomplete "label read failed"
+if [ "$collect" = 1 ]; then
+    stored="$(jq '.labels[].name |= ascii_downcase' <<<"$stored")" || incomplete "invalid labels"
+    jq -e 'any(.labels[]; .name == "needs-triage")' <<<"$stored" >/dev/null ||
+        incomplete "needs-triage removed before verification"
+fi
 for label in "${labels[@]+"${labels[@]}"}" "priority-ai:$priority_ai"; do
     if [ "$owner_type" = organization ] && [ "$label" = "priority-ai:$priority_ai" ]; then continue; fi
     jq -e --arg label "$label" 'any(.labels[]; .name == $label)' <<<"$stored" >/dev/null ||
@@ -189,7 +494,7 @@ else
     jq -e 'any(.labels[]; .name | test("^tier:[^:]+$") and . != "tier:pinned")' \
         <<<"$stored" >/dev/null || incomplete "derived Tier unavailable"
 fi
-if [ "${#inapplicable[@]}" -eq 0 ]; then
+if [ "$collect" = 0 ] && [ "${#inapplicable[@]}" -eq 0 ]; then
     jq -e 'all(.labels[]; .name != "needs-triage")' <<<"$stored" >/dev/null || incomplete "needs-triage remains"
 fi
 if [ "$owner_type" = organization ]; then
@@ -215,4 +520,19 @@ if [ "$owner_type" = organization ]; then
     ' <<<"$fields" >/dev/null || incomplete "stored classification/Priority (AI) mismatch"
 fi
 [ "${#inapplicable[@]}" -eq 0 ] || incomplete "inapplicable axes still need classification"
-printf 'file-review-finding: verified %s#%s with Priority (AI) %s\n' "$repo" "$issue" "$priority_ai" >&2
+if [ "$collect" = 1 ]; then
+    # Keep the new issue unavailable until the independent checks above pass.
+    discover
+    jq -e --argjson n "$issue" 'any(.[]; .number == $n)' "$tmp/direct.json" >/dev/null &&
+        [[ " $matches " == *" $issue "* ]] || die "collector $repo#$issue not visible after creation"
+    read_collector pending
+    [ "$(count_key)" = 1 ] || die "collector $repo#$issue lost its initial finding"
+    "$triage" label --repo "$repo" --issue "$issue" --reconcile --execute >&2 ||
+        incomplete "could not reconcile verified collector"
+    read_collector
+    [ "$(count_key)" = 1 ] || die "collector $repo#$issue lost its initial finding"
+    report_extras
+    printf 'file-review-finding: verified P3 finding on %s#%s\n' "$repo" "$issue" >&2
+else
+    printf 'file-review-finding: verified %s#%s with Priority (AI) %s\n' "$repo" "$issue" "$priority_ai" >&2
+fi
