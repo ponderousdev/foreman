@@ -49,7 +49,10 @@ run directory, and the active run identity. The policy is a
 `dev-flow-support/assets/devflow-policy.mjs`; this skill carries no interpreter for the legacy
 or v1 shape, and a reader refusal is a blocker carrying the reader's own
 migration message, never grounds to hand-decode the file or guess a cap
-(harmon-devkit#604). Create the record directory before
+(harmon-devkit#604). A `schema_version = 3` policy is accepted and stops as
+indeterminate at the stage entry point (`resolveStagePolicy`, which
+`assets/record-pass.sh` and the exit engine use), naming the v3 semantics the
+reader has not resolved yet (harmon-devkit#2268); that stop is a blocker too. Create the record directory before
 the first dispatch and retain `run.json`, `policy.json`, `passes/`,
 `adjudications/`, and `verdict.json` there; `/integrate` consumes that exact
 directory. Capture and refresh base and canonical head before every logical
@@ -93,6 +96,17 @@ A rewrite of `continue`, remediation, or exit handling must preserve
 this checkpoint; no path may harden round-one scaffolding first and classify it
 later.
 
+**A confirmed P2 is fixed before the change lands** (specs/dev-flow-v3.md
+§ Findings, harmon-devkit#2303). P0 and P1 still gate the local loops and the
+exit rules below are unchanged: a P2 never holds a confidence stage open. Fix a
+small confirmed P2 in the round that finds it — but only in a round that
+leaves the stage open. A P2 found in a round that ends the stage (it converges,
+or it is the capped final round) is adjudicated `defer`, never fixed in place,
+because a fix there would land with no round left to review it. Adjudicate the
+rest `defer` too, and integration settles each before the lane PR merges: a
+deferred finding settles only as fixed, declined with evidence, or filed as a
+follow-up issue (`integrate/SKILL.md`, "Findings deferred into this stage").
+
 **Splitting the mechanism out** is the disposition for scaffolding that is
 still wanted — deletion drops work that is genuinely needed, and restructuring
 to an invariant is unavailable because the subject is code rather than accreted
@@ -125,10 +139,10 @@ field). `priority_ai` is the lowercase adjudicated priority; unbadged + P3 is
 refused because an unbadged finding is adjudicated at least P2. No p4 mapping
 exists. Require exit 0;
 a partially created issue number is a blocker to resolve, never a reason to
-create again. Preserve the helper's issue number and actual Priority (AI) on
-its adjudication reference as `priority_ai`. Every new `file` + `issue_number`
-adjudication must carry the actual value the helper reports; the schema keeps
-it optional for retained records. This helper also handles every
+create again. For a new standalone `file` + `issue_number` adjudication, record
+the actual Priority (AI) as `priority_ai`. For P3 collector filings, omit `priority_ai`.
+Use the verified number as a string in the PR repository and `owner/repo#<n>`
+for a collector in another repository. This helper also handles every
 ordinary review finding filed as follow-up work; it does not change stage
 exit rules or the gating severity of an escalated P0/P1.
 
@@ -576,8 +590,7 @@ has no authenticated match and returns `retry`; `block` is terminal.
 For a round that fits one comment (sequence 1, within the 60,000-byte budget), start its first line with the JSON marker `<!-- dev-flow-v2-evidence: {"run_id":"<run_id>","stage":"<stage>","round":<n>,"sequence":1,"destination":"issue"} -->`; publish it through `assets/post-evidence.sh`.
 For a round exceeding the 60,000-byte single-comment budget, follow the split
 procedure above by hand; the helper posts single comments only.
-The helper requires a canonical `run-<issue>-<name>` identity and refuses
-`--issue` unless it matches that run's issue number.
+The helper resolves and cross-checks `--repo`, `--issue`, `--branch`, and `--run` through `dev-flow-support/assets/run-record.mjs`'s shared `resolveEvidenceDestination` helper before reservation or POST: canonical `run-<issue>-<name>` IDs preserve solo compatibility when no plan exists (while still refusing any conflict with an owning validated plan), and noncanonical planned run IDs (such as `lane-42-r1`) require a real `owner-slate` and latest validated plan with exactly one matching current or retained lane (never scanning stale plan revisions).
 The marker has exactly five fields: the run ID, a run-stage enum value, a
 positive round, sequence 1, and destination `issue`. The helper handles one
 round comment within a 60,000-byte budget; oversized or split projections are
@@ -613,8 +626,7 @@ bounded candidate set (at most ten 100-comment pages; a full final page
 blocks), and posts only on monitor `retry`. It adopts the monitor's lowest
 authenticated match and revalidates the readback on every re-arm. A failed
 or ambiguous post is resumed with the same destination and scope, never by a
-direct comment write. The helper binds the destination repository to origin
-and the issue to the run identity.
+direct comment write. The helper binds the destination repository to the verified lane origin (and owning plan when present) and the issue to the canonical run identity or the latest validated plan's single matching current or retained lane, refusing missing, malformed, ambiguous, stale, or conflicting bindings before reservation or POST.
 After a successful reservation, the exact comment bytes persist atomically
 beside it as `<event>.body.md`. That copy is authoritative only while the
 event reservation exists; an orphan copy is replaced. On re-arm omit `--body-file` to reuse that copy, or supply the identical body. A changed
@@ -699,10 +711,29 @@ restate `verdict.split_candidate` into a report by hand in the meantime: it is
 branch-controlled, and corroborating it against the record is exactly the work
 that issue exists to do. A `converged` result advances by default, but an attributable
 operator may override it upward to exactly one additional pass while the
-resolved stage cap still has headroom. Before dispatch, append that operator's
-reason and attribution to `run.json.interventions` as `kind: other`. Above the
+resolved stage cap still has headroom. Before dispatch, record it with
+`run-record.mjs upward-override --stage <stage> --round <next round> --actor
+<operator> --instruction "<reason>" --policy <file>` and the usual run and
+owner arguments. Supply exactly one of `--merge-base-policy <file>` with
+the trusted merge-base copy or `--merge-base-policy-absent` when the merge
+base has no policy. Use the same `--repo-root` and trusted `--exit-engine`
+as `record-pass.sh` when applicable. The writer takes rigor from the run's
+`policy.json` and ignores a caller's `--rigor`. It refreshes the ledger and head
+map, then requires the governing engine to confirm convergence of the prior
+round at the current head (§ Stage advance write). A note in
+`run.json.interventions` alone cannot authorize another pass.
+Before any pass for that round is receipted, an operator can withdraw a
+mistaken request with `run-record.mjs revoke-upward-override --stage <stage>
+--round <round> --grant-at <grant.at> --actor <operator> --instruction
+"<reason>"` and the usual run and owner arguments. Copy the grant's exact
+`at` value from `run.json.upward_overrides`. The writer keeps the grant and
+adds a dated, attributed `revocation`. Retrying that withdrawal leaves a
+replacement grant intact. Use a distinct timestamp for a replacement.
+Withdrawal releases only that grant's hold on advancement. A late pass
+follows ordinary admission and still needs adjudication. Re-read the record
+and recompute the exit to determine which round is owed. Above the
 cap, require the explicit cap authorization below instead of treating an
-intervention as authority. Never override an exit downward or reinterpret
+override as authority. Never override an exit downward or reinterpret
 the script's outcome.
 
 ### Maintainer-authorized rounds above the cap
@@ -786,8 +817,13 @@ other readiness condition still applies unchanged).
 ### Stage advance write
 
 Without that recorded upward override, an `action: advance` result is the sole
-authority to advance the run record. Take the shared `run.json.wlock` mutex
-and read/validate `run.json` inside it. First recognize and
+authority to advance the run record. `run-record.mjs transition` (below) takes
+the shared `run.json.wlock` mutex itself and performs the read, the checks, the
+append, the publication and the readback inside it. Never hold that mutex
+around the command: it is not reentrant, so the command would wait on it and
+fail after 15 seconds. A hand-written writer outside the command uses
+`withMutex` and `writeValidated` instead. Inside the mutex, the command reads
+and validates `run.json`, then works through these steps. First recognize and
 validate an exact already-applied current-to-next transition; adopt it and
 complete the remaining readback, publication, and next-stage steps without
 appending a second transition. Otherwise require the last transition to name
@@ -806,6 +842,52 @@ transition shape. Publish the close and append together through
 holding the shared mutex. Its validated canonical readback must succeed
 before publishing evidence or entering the next stage.
 
+Perform this write with `run-record.mjs transition`, bound to the record the
+verdict was computed from (harmon-devkit#958):
+
+```sh
+node "$support_dir/run-record.mjs" transition --slate <slate> --session <session> \
+  --owner-token <token> --run-id <run-id> --stage <next> --exit "<rule>: <detail>" \
+  --at <timestamp> --from-stage <current> --record-digest sha256:<hex> --generation <generation>
+```
+
+`--record-digest` is the sha256 of the exact `run.json` bytes read by the exit
+computation that authorized the advance. The round's evidence registration
+changes `run.json`, so hash it after that registration, then recompute the exit
+on those bytes and advance from that verdict. A digest refusal is then never
+the routine first result. `--generation` is the active run generation the run was
+dispatched under. The binding is required for every transition out of
+`challenge` or `review` other than one back to `implement`. While holding the
+mutex, the writer takes the active pointer's monitor lock (after the mutex, the
+order `lane-init`'s activation uses) and holds it through publication, so no
+generation bump can land between its check and the rename (harmon-devkit#2437).
+Under both it checks all of the following, and refuses before renaming any
+candidate if one fails:
+
+- the run's active pointer names this run at `--generation`;
+- the last transition is `--from-stage`;
+- no upward override of `--from-stage` is outstanding;
+- the current `run.json` bytes still hash to `--record-digest`.
+
+Any write since that read moves the digest, so a concurrent advance or an
+upward override recorded after the verdict is never overwritten. That includes
+this orchestrator's own evidence registration. After a refusal, re-read the
+record first. If its `upward_overrides` holds an entry without a `revocation` for this stage whose
+round has no `adjudications/<stage>-r<round>.json` yet, the override is
+outstanding: honor it as the rule at the top of this section requires and
+dispatch that round's pass, or, when dev-flow-exit already reports action
+adjudicate for a pass receipted for that round, adjudicate that pass instead,
+rather than advancing over it. Once that round is
+adjudicated the override is spent, and the new exit verdict governs. With no
+outstanding override, recompute the exit and advance from that verdict and the
+new digest. The writer adopts an already-applied transition only when it is
+this exact advance: same `<next>` and `--exit`, the same explicitly supplied
+`--at`, and undoing it reproduces the bound bytes. So retry with the same
+captured timestamp, passed as `--at`; a retry without `--at` is refused,
+because the defaulted timestamp is the current second, which a concurrent
+advance can share. A duplicate advance with any other exit or timestamp is
+refused.
+
 After releasing the shared mutex, run
 `node "$support_dir/stage-labels.mjs" reconcile --record "$record_dir"` for both
 a fresh write and an adopted already-applied transition. Use the active run's
@@ -815,7 +897,8 @@ retain the command for retry. The validated transition remains committed.
 This advance recipe covers stages whose resolved cap is at least `1`. The next
 stage is `review` after a terminal `challenge`; a terminal `review` enters
 `security`. A cap-zero advance is outside this recipe and tracked in #957.
-Deferred P2s remain recorded for integration.
+Deferred P2s remain recorded for integration, which settles each before the
+lane PR merges (§ Stage invariants).
 
 For a foreign lane, `record-pass.sh --repo-root` and `post-evidence.sh
 --repo-root` name the conductor checkout that owns the run and monitor.

@@ -48,7 +48,7 @@ try {
       ? ['pipe', 'pipe', 'pipe', 'ignore', 'ignore', 'ignore', 'ignore', 'ignore', 'ignore', 9]
       : ['pipe', 'pipe', 'pipe'] }).trim();
   const monitor = join(assetDir, '../../orchestrate/assets/dev-flow-monitor.sh');
-  const { withMutex, validateFile, writeValidated, runRepository } = await import(pathToFileURL(join(assetDir, '../../dev-flow-support/assets/run-record.mjs')).href);
+  const { withMutex, validateFile, writeValidated, resolveEvidenceDestination } = await import(pathToFileURL(join(assetDir, '../../dev-flow-support/assets/run-record.mjs')).href);
   const marker = read(o['marker-file']);
   const stages = ['kickoff', 'claim', 'explore', 'plan', 'implement', 'verify', 'challenge', 'review', 'security', 'integration'];
   if (!marker || typeof marker !== 'object' || Array.isArray(marker)
@@ -62,14 +62,20 @@ try {
   const markerLine = `<!-- dev-flow-v2-evidence: ${JSON.stringify({ run_id: marker.run_id, stage: marker.stage, round: marker.round, sequence: marker.sequence, destination: marker.destination })} -->`;
   if (!/^[^/\s]+\/[^/\s]+$/.test(o.repo) || !/^[0-9a-f]{40}$/.test(o.head)
       || !/^[1-9][0-9]*$/.test(o['actor-id']) || !Number.isSafeInteger(Number(o['actor-id']))
-      || !/^[1-9][0-9]*$/.test(o.issue)) fail('invalid repository, head, actor or issue');
-  const issueMatch = /^run-([1-9][0-9]*)-/.exec(marker.run_id);
-  if (!issueMatch || !Number.isSafeInteger(Number(issueMatch[1])) || issueMatch[1] !== o.issue) fail('issue does not match canonical run identity');
+      || !/^[1-9][0-9]*$/.test(o.issue) || !Number.isSafeInteger(Number(o.issue))) fail('invalid repository, head, actor or issue');
   const runPath = realpathSync(o.run);
   const state = sh('bash', [monitor, 'state-path', '--repo-root', o['repo-root'], '--run-id', marker.run_id]);
   if (runPath !== join(dirname(state), 'run.json')) fail('run path is not canonical for the monitor');
   validateFile('run', runPath, 'existing run record');
   let run = read(runPath);
+  const destination = resolveEvidenceDestination({
+    runDir: dirname(runPath),
+    conductorRoot: o['repo-root'],
+    runId: marker.run_id,
+    branch: o.branch,
+    repo: o.repo,
+    issue: o.issue,
+  });
   const roundName = `${marker.stage}-r${marker.round}`;
   const adjudicationPath = join(dirname(runPath), 'adjudications', `${roundName}.json`);
   if (!existsSync(adjudicationPath)) fail(`round ${roundName} has no retained adjudication`);
@@ -130,13 +136,13 @@ try {
     if (error.code === 'ENOENT') fail('gitleaks is required on PATH to scan evidence before reservation');
     fail(`gitleaks secret scan refused comment (detection or scanner failure, exit ${error.status ?? 'unknown'}); no reservation or POST`);
   }
-  const laneRoot = runRepository(dirname(runPath), o['repo-root']);
+  const laneRoot = destination.laneRoot;
   const origin = sh('git', ['-C', laneRoot, 'remote', 'get-url', 'origin']);
   const repoURL = sh('gh', ['repo', 'view', origin, '--json', 'url', '-q', '.url']);
-  if (repoURL.toLowerCase() !== `https://github.com/${o.repo}`.toLowerCase()) fail('repository does not match origin');
+  if (repoURL.toLowerCase() !== `https://github.com/${destination.repo}`.toLowerCase()) fail('repository does not match origin');
   const actor = JSON.parse(sh('gh', ['api', 'user']));
   if (actor.id !== Number(o['actor-id'])) fail('authenticated actor does not match requested actor');
-  const common = ['--active-state', o['active-state'], '--run-id', marker.run_id, '--branch', o.branch, '--generation', o.generation, '--repo-root', o['repo-root']];
+  const common = ['--active-state', o['active-state'], '--run-id', marker.run_id, '--branch', destination.branch, '--generation', o.generation, '--repo-root', o['repo-root']];
   const digest = sha(body);
   sh('bash', [monitor, 'reserve', '--state', state, '--event', event, '--action', 'comment', '--expected-head', o.head, '--writer', 'feature-owner', ...common, '--trusted-actor-id', o['actor-id'], '--evidence-role', o.role, '--evidence-finder', o.finder, '--marker', markerLine, '--payload-digest', digest,
     '--comment-lock-fd', '9']);
@@ -154,7 +160,7 @@ try {
     const bodyFile = join(scratch, 'body.md');
     const observed = join(scratch, 'observed.json');
     writeFileSync(bodyFile, body);
-    const endpoint = `repos/${o.repo}/issues/${o.issue}/comments`;
+    const endpoint = `repos/${destination.repo}/issues/${destination.issue}/comments`;
     const fetchCandidates = () => {
       // Bound the complete destination read to 1000 comments. A full tenth
       // page is indeterminate, never permission to post from a partial set.
@@ -219,8 +225,21 @@ if [ -n "$run_file" ]; then
         echo 'post-evidence: python3 is required for the publication lock' >&2
         exit 2
     }
+    # How long a second publisher waits for the first to finish its whole
+    # transaction. A caller on a loaded host (or a test) may raise it. Only an
+    # unset value takes the default; an empty one is refused like any other
+    # invalid bound, and so is anything above a day, before the lock is opened.
+    lock_wait="${POST_EVIDENCE_LOCK_WAIT_SECONDS-30}"
+    case "$lock_wait" in
+    '' | *[!0-9]* | 0* | ??????*) lock_wait=invalid ;;
+    esac
+    if [ "$lock_wait" = invalid ] || [ "$lock_wait" -gt 86400 ]; then
+        echo 'post-evidence: POST_EVIDENCE_LOCK_WAIT_SECONDS must be a positive integer no greater than 86400' >&2
+        exit 2
+    fi
     runner=(python3 -B -c '
 import fcntl, os, sys, time
+wait = int(sys.argv.pop(1))
 run = os.path.realpath(sys.argv[1])
 if not os.path.isfile(run):
     sys.exit("post-evidence: run file does not exist")
@@ -229,17 +248,19 @@ if fd != 9:
     os.dup2(fd, 9)
     os.close(fd)
 os.set_inheritable(9, True)
-deadline = time.monotonic() + 30
+deadline = time.monotonic() + wait
 while True:
     try:
         fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
         break
     except BlockingIOError:
-        if time.monotonic() >= deadline:
-            sys.stderr.write("post-evidence: publication lock unavailable after 30 seconds\n")
-            sys.exit(2)
         time.sleep(0.1)
+    # Checked before every retry: a contender that wakes past its deadline
+    # gives up even if the lock has since been released.
+    if time.monotonic() >= deadline:
+        sys.stderr.write("post-evidence: publication lock unavailable after %d seconds\n" % wait)
+        sys.exit(2)
 os.execvp(sys.argv[2], sys.argv[2:])
-' "$run_file" "${runner[@]}")
+' "$lock_wait" "$run_file" "${runner[@]}")
 fi
 exec "${runner[@]}"
